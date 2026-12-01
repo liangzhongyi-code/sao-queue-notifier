@@ -38,6 +38,18 @@ MAINTENANCE_KEYWORDS = (
 )
 
 
+def safe_print(msg: str, stream=None):
+    target = sys.stdout if stream is None else stream
+    if target is None:
+        return
+    try:
+        print(msg, file=target, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(target, "encoding", None) or "utf-8"
+        safe_text = msg.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe_text, file=target, flush=True)
+
+
 def detect_maintenance(raw: str) -> bool:
     if not raw:
         return False
@@ -220,7 +232,7 @@ def send_discord_embed(
         if logger:
             logger(msg)
         else:
-            print(msg, flush=True)
+            safe_print(msg)
         return False, "尚未填寫 Discord Webhook 網址"
 
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -253,14 +265,14 @@ def send_discord_embed(
             if logger:
                 logger(f"[Discord 錯誤] {err_msg}")
             else:
-                print(f"[Discord Error] {err_msg}", flush=True)
+                safe_print(f"[Discord Error] {err_msg}")
             return False, err_msg
         except Exception as e:
             err_msg = str(e)
             if logger:
                 logger(f"[Discord 錯誤] {err_msg}")
             else:
-                print(f"[Discord Error] {err_msg}", flush=True)
+                safe_print(f"[Discord Error] {err_msg}")
             return False, err_msg
     return False, "發送失敗"
 
@@ -304,7 +316,7 @@ class QueueTracker:
         if self.logger:
             self.logger(line)
         else:
-            print(line, flush=True)
+            safe_print(line)
 
     def _emit_change(self):
         if self.on_change:
@@ -1138,9 +1150,9 @@ def main():
     if args.test_discord:
         ok, msg = send_test_notification(cfg)
         if not ok:
-            print(f"測試失敗：{msg}", file=sys.stderr)
+            safe_print(f"測試失敗：{msg}", stream=sys.stderr)
             sys.exit(1)
-        print("測試通知發送成功！")
+        safe_print("測試通知發送成功！")
         sys.exit(0)
 
     data_dir = os.getenv("DATA_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
