@@ -12,3 +12,6 @@ __pycache__/
 build/
 dist/
 *.spec
+
+# IDE 設定
+.idea/
