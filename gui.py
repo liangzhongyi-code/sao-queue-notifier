@@ -23,6 +23,7 @@ ACCENT = "#38BDF8"
 GREEN = "#34D399"
 AMBER = "#FBBF24"
 RED = "#F87171"
+PURPLE = "#C084FC"
 BORDER = "#334155"
 
 
@@ -377,14 +378,18 @@ class SaoQueueNotifierApp:
         else:
             self.status_badge.configure(text=f"● 等待瀏覽器連線（:{self.config.port}）", fg=AMBER)
 
-        if mode == "queuing" and pos is not None:
+        if mode == "maintenance":
+            self.lbl_pos.configure(text="伺服器維護／更新中", fg=PURPLE)
+        elif mode == "queuing" and pos is not None:
             self.lbl_pos.configure(text=f"第 {pos} 位", fg=AMBER if pos <= self.config.alert_threshold else ACCENT)
         elif clients > 0:
             self.lbl_pos.configure(text="目前未排隊", fg=GREEN)
         else:
             self.lbl_pos.configure(text="等待連線中", fg=FG_MUTED)
 
-        if self.config.report_mode == "milestone":
+        if mode == "maintenance":
+            self.lbl_next.configure(text="下次預計通知：伺服器開機時")
+        elif self.config.report_mode == "milestone":
             if mode == "queuing":
                 next_txt = f"第 {next_pos} 位" if next_pos is not None else "排隊完成時"
             else:

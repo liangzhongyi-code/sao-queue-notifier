@@ -170,6 +170,66 @@ class TestSaoQueueNotifier(unittest.TestCase):
             tracker.record_update({"pos": "5", "raw": "練功排隊 第 5 位"}, now_ts=t)
             self.assertEqual(len(events), 8)
 
+    def test_maintenance_detection_and_recovery(self):
+        self.assertTrue(bot.detect_maintenance("Snored Art Online 世界暫停中 茅廁晶彥按下了暫停鍵... Discord 官方網站"))
+        self.assertTrue(bot.detect_maintenance("伺服器維護中，請稍候"))
+        self.assertFalse(bot.detect_maintenance("練功排隊 第 120 位 六頭鎖鏈康尼"))
+
+        events = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tracker = bot.QueueTracker(
+                config=bot.BotConfig(report_mode="milestone", finish_confirm_sec=8),
+                status_file=os.path.join(tmpdir, "queue_status.json"),
+                notifier=lambda **kw: events.append(kw) or True,
+            )
+            t = 1_700_000_000.0
+            # Start queuing at 120
+            tracker.record_update({"pos": "120", "raw": "練功排隊 第 120 位"}, now_ts=t)
+            self.assertEqual(tracker.mode, "queuing")
+            self.assertEqual(len(events), 1)
+
+            # Server enters maintenance -> should notify maintenance, NOT "排隊完成"
+            t += 60
+            maint_raw = "Snored Art Online 世界暫停中 茅廁晶彥按下了暫停鍵... Discord 官方網站"
+            tracker.record_update({"pos": "", "raw": maint_raw}, now_ts=t)
+            self.assertEqual(tracker.mode, "maintenance")
+            self.assertEqual(len(events), 2)
+            self.assertIn("維護／更新中", events[-1]["title"])
+            self.assertNotIn("排隊完成", events[-1]["title"])
+            self.assertIn("第 **120** 位", events[-1]["description"])
+            self.assertTrue(events[-1]["mention"])
+
+            # Repeated maintenance heartbeats should NOT spam
+            for _ in range(3):
+                t += 20
+                tracker.record_update({"pos": "", "raw": maint_raw}, now_ts=t)
+                tracker.check_periodic(now_ts=t + 5)
+            self.assertEqual(len(events), 2)
+
+            # Server recovers to normal game/login page (non-maintenance, no queue)
+            t += 120
+            tracker.record_update({"pos": "", "raw": "Snored Art Online 開始遊戲 登入"}, now_ts=t)
+            self.assertEqual(tracker.mode, "maintenance")  # waiting finish_confirm_sec
+            tracker.check_periodic(now_ts=t + 9)
+            self.assertEqual(tracker.mode, "idle")
+            self.assertEqual(len(events), 3)
+            self.assertIn("維護／更新已結束", events[-1]["title"])
+            self.assertTrue(events[-1]["mention"])
+
+            # Enter maintenance again from idle, then recover directly into queue
+            t += 60
+            tracker.record_update({"pos": "", "raw": maint_raw}, now_ts=t)
+            self.assertEqual(tracker.mode, "maintenance")
+            self.assertEqual(len(events), 4)
+
+            t += 90
+            tracker.record_update({"pos": "88", "raw": "練功排隊 第 88 位"}, now_ts=t)
+            self.assertEqual(tracker.mode, "queuing")
+            self.assertEqual(tracker.next_notify_pos, 50)
+            self.assertEqual(len(events), 5)
+            self.assertIn("更新完成", events[-1]["title"])
+            self.assertTrue(events[-1]["mention"])
+
     def test_server_websocket_and_http(self):
         events = []
         with tempfile.TemporaryDirectory() as tmpdir:

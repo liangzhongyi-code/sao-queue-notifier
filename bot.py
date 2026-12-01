@@ -17,11 +17,32 @@ from datetime import datetime, timedelta, timezone
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
-COLOR_INFO = 0x3B82F6      # 藍：一般進度回報
-COLOR_START = 0x06B6D4     # 青：開始監控
-COLOR_ALERT = 0xF59E0B     # 橘：即將排到
-COLOR_SUCCESS = 0x10B981   # 綠：排隊完成 / 恢復連線
-COLOR_DANGER = 0xEF4444    # 紅：斷線逾時
+COLOR_INFO = 0x3B82F6         # 藍：一般進度回報
+COLOR_START = 0x06B6D4        # 青：開始監控
+COLOR_ALERT = 0xF59E0B        # 橘：即將排到
+COLOR_SUCCESS = 0x10B981      # 綠：排隊完成 / 恢復連線 / 更新結束
+COLOR_DANGER = 0xEF4444       # 紅：斷線逾時
+COLOR_MAINTENANCE = 0xA855F7  # 紫：伺服器維護／更新中
+
+MAINTENANCE_KEYWORDS = (
+    "世界暫停中",
+    "按下了暫停鍵",
+    "系統維護",
+    "伺服器維護",
+    "維護中",
+    "更新中",
+    "停機維護",
+    "暫停服務",
+    "under maintenance",
+    "server maintenance",
+)
+
+
+def detect_maintenance(raw: str) -> bool:
+    if not raw:
+        return False
+    lower = raw.lower()
+    return any(kw in lower for kw in MAINTENANCE_KEYWORDS)
 
 
 def normalize_mention(raw: str) -> str:
@@ -260,7 +281,7 @@ class QueueTracker:
         self.on_change = on_change
         self.lock = threading.Lock()
         self.active_clients = 0
-        self.mode = "idle"  # "idle" | "queuing"
+        self.mode = "idle"  # "idle" | "queuing" | "maintenance"
         self.started_at = now_local(self.config.tz_offset_hours).isoformat(timespec="seconds")
         self.first: dict | None = None
         self.latest: dict | None = None
@@ -268,10 +289,13 @@ class QueueTracker:
         self.last_seen_ts: float | None = None
         self.last_report_ts: float = 0.0
         self.last_reported_pos: int | None = None
+        self.last_known_pos: int | None = None
         self.next_notify_pos: int | None = None
         self.low_alert_sent: bool = False
         self.stale_alert_sent: bool = False
         self.none_since: float | None = None
+        self.maintenance_since: float | None = None
+        self.recovery_since: float | None = None
         self._save_state_locked()
 
     def _log(self, msg: str):
@@ -454,7 +478,8 @@ class QueueTracker:
         raw = str(data.get("raw", "") or "")[:500]
         title = str(data.get("title", "") or "")[:200]
         href = str(data.get("href", "") or "")[:300]
-        pos = parse_pos(data.get("pos"), raw)
+        is_maint = detect_maintenance(raw)
+        pos = None if is_maint else parse_pos(data.get("pos"), raw)
 
         entry = {
             "ts": round(now_ts, 2),
@@ -475,9 +500,47 @@ class QueueTracker:
             self.last_seen_ts = now_ts
             self.latest = entry
 
-            if pos is not None:
+            if is_maint:
                 self.none_since = None
-                if self.mode == "idle":
+                self.recovery_since = None
+                if self.mode != "maintenance":
+                    was_queuing = self.mode == "queuing"
+                    interrupted_pos = self.last_known_pos if was_queuing else None
+                    self.mode = "maintenance"
+                    self.maintenance_since = now_ts
+                    self.stale_alert_sent = False
+                    self.low_alert_sent = False
+                    self.last_reported_pos = None
+                    self.next_notify_pos = None
+                    if was_queuing and interrupted_pos is not None:
+                        desc = (
+                            f"偵測到遊戲進入暫停／更新畫面，原本排隊已中斷（中斷前最後順位：第 **{interrupted_pos}** 位）。\n"
+                            "待伺服器開機後會自動通知你！"
+                        )
+                    else:
+                        desc = "偵測到遊戲進入暫停／更新畫面。\n待伺服器開機後會自動通知你！"
+                    notifications.append(
+                        (
+                            "🛠️ 伺服器維護／更新中",
+                            desc,
+                            COLOR_MAINTENANCE,
+                            [{"name": "最新頁面摘錄", "value": f"`{raw[:140] or '無'}`", "inline": False}],
+                            True,
+                            href or None,
+                        )
+                    )
+            elif pos is not None:
+                self.none_since = None
+                self.recovery_since = None
+                self.last_known_pos = pos
+                if self.mode in ("idle", "maintenance"):
+                    came_from_maint = self.mode == "maintenance"
+                    maint_elapsed = (
+                        format_duration(now_ts - self.maintenance_since)
+                        if (came_from_maint and self.maintenance_since is not None)
+                        else None
+                    )
+                    self.maintenance_since = None
                     self.mode = "queuing"
                     self.first = entry
                     self.history = [{"ts": entry["ts"], "iso": now_iso, "pos": pos}]
@@ -493,7 +556,7 @@ class QueueTracker:
 
                     is_low = pos <= cfg.alert_threshold
                     if cfg.report_mode == "milestone":
-                        start_desc = (
+                        rule_desc = (
                             f"已連線至 `{title or 'Snored Art Online'}`；"
                             "通知節點：百位整數（300/200/100）→ 50 → 每 10 位（40/30/20/10）。"
                         )
@@ -510,19 +573,32 @@ class QueueTracker:
                             {"name": "頁面摘錄", "value": f"`{raw[:140] or '無'}`", "inline": False},
                         ]
                     else:
-                        start_desc = f"已連線至 `{title or 'Snored Art Online'}`，每 {cfg.report_interval_sec} 秒回報一次進度。"
+                        rule_desc = f"已連線至 `{title or 'Snored Art Online'}`，每 {cfg.report_interval_sec} 秒回報一次進度。"
                         start_fields = [{"name": "頁面摘錄", "value": f"`{raw[:140] or '無'}`", "inline": False}]
 
-                    notifications.append(
-                        (
-                            f"🔥 即將排到！目前第 {pos} 位" if is_low else f"🚀 開始監控練功排隊：第 {pos} 位",
-                            start_desc,
-                            COLOR_ALERT if is_low else COLOR_START,
-                            start_fields,
-                            is_low,
-                            href or None,
+                    if came_from_maint:
+                        maint_prefix = f"伺服器已重新開機（維護耗時約 **{maint_elapsed}**）。\n" if maint_elapsed else "伺服器已重新開機。\n"
+                        notifications.append(
+                            (
+                                f"🟢 伺服器更新完成！目前排隊：第 {pos} 位",
+                                maint_prefix + rule_desc,
+                                COLOR_SUCCESS,
+                                start_fields,
+                                True,
+                                href or None,
+                            )
                         )
-                    )
+                    else:
+                        notifications.append(
+                            (
+                                f"🔥 即將排到！目前第 {pos} 位" if is_low else f"🚀 開始監控練功排隊：第 {pos} 位",
+                                rule_desc,
+                                COLOR_ALERT if is_low else COLOR_START,
+                                start_fields,
+                                is_low,
+                                href or None,
+                            )
+                        )
                 else:
                     should_append = (
                         len(self.history) == 0
@@ -603,6 +679,12 @@ class QueueTracker:
                         self.none_since = now_ts
                     if now_ts - self.none_since >= cfg.finish_confirm_sec:
                         notifications.append(self._finish_queue_locked(now_ts, raw, href))
+                elif self.mode == "maintenance":
+                    if len(raw.strip()) >= 4:
+                        if self.recovery_since is None:
+                            self.recovery_since = now_ts
+                        if now_ts - self.recovery_since >= cfg.finish_confirm_sec:
+                            notifications.append(self._finish_maintenance_locked(now_ts, raw, href))
 
             self._save_state_locked()
 
@@ -614,6 +696,25 @@ class QueueTracker:
 
         self._emit_change()
         return {"ok": True, "mode": self.mode, "pos": pos, "ts": now_iso}
+
+    def _finish_maintenance_locked(self, now_ts: float, raw: str, href: str) -> tuple:
+        elapsed = (
+            format_duration(now_ts - self.maintenance_since)
+            if self.maintenance_since is not None
+            else "未知"
+        )
+        self.mode = "idle"
+        self.maintenance_since = None
+        self.recovery_since = None
+        self.last_known_pos = None
+        return (
+            "🟢 伺服器維護／更新已結束！",
+            f"遊戲已離開暫停／更新畫面（耗時約 **{elapsed}**），請切回瀏覽器確認登入或重新排隊。",
+            COLOR_SUCCESS,
+            [{"name": "最新頁面摘錄", "value": f"`{raw[:140] or '無'}`", "inline": False}],
+            True,
+            href or None,
+        )
 
     def _finish_queue_locked(self, now_ts: float, raw: str, href: str) -> tuple:
         first_pos = self.first.get("pos") if self.first else None
@@ -628,6 +729,7 @@ class QueueTracker:
         self.stale_alert_sent = False
         self.low_alert_sent = False
         self.last_reported_pos = None
+        self.last_known_pos = None
         self.next_notify_pos = None
         return (
             "🎉 排隊完成／已進入遊戲！",
@@ -643,11 +745,16 @@ class QueueTracker:
         notifications: list[tuple] = []
 
         with self.lock:
-            if self.mode != "queuing":
-                return
             cfg = self.config
-
-            if self.none_since is not None and (now_ts - self.none_since) >= cfg.finish_confirm_sec:
+            if self.mode == "maintenance":
+                if self.recovery_since is not None and (now_ts - self.recovery_since) >= cfg.finish_confirm_sec:
+                    raw = self.latest.get("raw", "") if self.latest else ""
+                    href = self.latest.get("href", "") if self.latest else ""
+                    notifications.append(self._finish_maintenance_locked(now_ts, raw, href))
+                    self._save_state_locked()
+            elif self.mode != "queuing":
+                return
+            elif self.none_since is not None and (now_ts - self.none_since) >= cfg.finish_confirm_sec:
                 raw = self.latest.get("raw", "") if self.latest else ""
                 href = self.latest.get("href", "") if self.latest else ""
                 notifications.append(self._finish_queue_locked(now_ts, raw, href))
