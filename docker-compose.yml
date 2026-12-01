@@ -1,0 +1,11 @@
+services:
+  sao-queue-notifier:
+    build: .
+    container_name: sao-queue-notifier
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:${HOST_PORT:-18765}:18765"
+    volumes:
+      - ./data:/app/data

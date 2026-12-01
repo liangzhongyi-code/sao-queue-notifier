@@ -1,0 +1,14 @@
+# 機密與個人設定（絕對不要提交到 GitHub）
+.env
+config.json
+
+# 執行期資料與快取
+data/
+__pycache__/
+*.pyc
+*.pyo
+
+# PyInstaller 打包產物
+build/
+dist/
+*.spec
