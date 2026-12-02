@@ -2,11 +2,8 @@
 
 Set-Location $PSScriptRoot
 
-python -m PyInstaller --version *> $null
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "正在安裝 PyInstaller..."
-    python -m pip install --user pyinstaller
-}
+Write-Host "正在安裝 GUI 與打包相依套件..."
+python -m pip install --user -r requirements-gui.txt pyinstaller
 
 Write-Host "開始打包 SAOQueueNotifier.exe..."
 python -m PyInstaller `
@@ -15,6 +12,7 @@ python -m PyInstaller `
     --onefile `
     --windowed `
     --name "SAOQueueNotifier" `
+    --hidden-import pystray._win32 `
     --add-data "tampermonkey\sao-queue-reporter.user.js;tampermonkey" `
     gui.py
 

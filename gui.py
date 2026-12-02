@@ -9,6 +9,17 @@ import webbrowser
 
 from bot import BotConfig, QueueBotServer, format_duration, normalize_mention, send_test_notification
 
+try:
+    import pystray
+    from PIL import Image, ImageDraw
+
+    HAS_TRAY = True
+except ImportError:
+    pystray = None
+    Image = None
+    ImageDraw = None
+    HAS_TRAY = False
+
 USERSCRIPT_RAW_URL = (
     "https://raw.githubusercontent.com/liangzhongyi-code/sao-queue-notifier/main/tampermonkey/sao-queue-reporter.user.js"
 )
@@ -38,12 +49,25 @@ def get_resource_path(rel_path: str) -> str:
     return os.path.join(base, rel_path)
 
 
+def create_tray_image(dot_color: str = ACCENT):
+    if not HAS_TRAY:
+        return None
+    size = 64
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle((2, 2, size - 3, size - 3), radius=14, fill="#0F172A", outline="#475569", width=3)
+    draw.ellipse((14, 14, size - 15, size - 15), fill=dot_color)
+    draw.ellipse((24, 24, size - 25, size - 25), fill="#0F172A")
+    draw.ellipse((27, 27, size - 28, size - 28), fill="#F8FAFC")
+    return img
+
+
 class SaoQueueNotifierApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("SAO 練功排隊通知器")
-        self.root.geometry("700x760")
-        self.root.minsize(640, 680)
+        self.root.geometry("700x790")
+        self.root.minsize(640, 710)
         self.root.configure(bg=BG_MAIN)
 
         self.app_dir = get_app_dir()
@@ -55,11 +79,18 @@ class SaoQueueNotifierApp:
         self.ui_queue: queue.Queue = queue.Queue()
         self.webhook_visible = False
 
+        self.tray_icon = None
+        self.tray_status_text = "目前狀態：啟動中..."
+        self._tray_color_cache: str | None = None
+        self._tray_hint_shown = False
+        self._is_quitting = False
+
         self._setup_styles()
         self._build_ui()
         self._load_form_from_config()
+        self._setup_tray()
 
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_window_close_request)
         self.root.after(150, self._poll_ui_queue)
         self.root.after(200, self._start_server)
 
@@ -81,9 +112,16 @@ class SaoQueueNotifierApp:
             font=("Microsoft JhengHei UI", 10),
         )
         style.map("TRadiobutton", background=[("active", BG_CARD)], foreground=[("active", ACCENT)])
+        style.configure(
+            "TCheckbutton",
+            background=BG_CARD,
+            foreground=FG_TEXT,
+            font=("Microsoft JhengHei UI", 9),
+        )
+        style.map("TCheckbutton", background=[("active", BG_CARD)], foreground=[("active", ACCENT)])
 
     def _make_button(self, parent, text, command, bg="#2563EB", hover="#1D4ED8", fg="#FFFFFF"):
-        btn = tk.Button(
+        return tk.Button(
             parent,
             text=text,
             command=command,
@@ -98,10 +136,9 @@ class SaoQueueNotifierApp:
             cursor="hand2",
             font=("Microsoft JhengHei UI", 9, "bold"),
         )
-        return btn
 
     def _make_entry(self, parent, textvariable, show="", width=None):
-        entry = tk.Entry(
+        return tk.Entry(
             parent,
             textvariable=textvariable,
             show=show,
@@ -115,7 +152,6 @@ class SaoQueueNotifierApp:
             highlightcolor=ACCENT,
             font=("Consolas", 10),
         )
-        return entry
 
     def _build_ui(self):
         outer = tk.Frame(self.root, bg=BG_MAIN, padx=18, pady=14)
@@ -132,6 +168,11 @@ class SaoQueueNotifierApp:
             fg=FG_TEXT,
             font=("Microsoft JhengHei UI", 15, "bold"),
         ).pack(side="left")
+
+        if HAS_TRAY:
+            self._make_button(
+                header, "縮到右下角", self._hide_to_tray, bg="#334155", hover="#475569"
+            ).pack(side="right", padx=(8, 0))
 
         self.status_badge = tk.Label(
             header,
@@ -223,7 +264,7 @@ class SaoQueueNotifierApp:
 
         # Numeric fields row
         num_row = tk.Frame(cfg_card, bg=BG_CARD)
-        num_row.pack(fill="x", pady=(0, 12))
+        num_row.pack(fill="x", pady=(0, 10))
 
         self.var_interval = tk.StringVar()
         self.var_threshold = tk.StringVar()
@@ -241,17 +282,39 @@ class SaoQueueNotifierApp:
             tk.Label(col, text=label_text, bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 9)).pack(anchor="w")
             self._make_entry(col, var, width=10).pack(fill="x", pady=(3, 0), ipady=4)
 
-        # Action buttons row 1
+        # Tray option checkbox
+        self.var_minimize_to_tray = tk.BooleanVar(value=True)
+        tray_row = tk.Frame(cfg_card, bg=BG_CARD)
+        tray_row.pack(fill="x", pady=(0, 12))
+        chk_text = (
+            "按右上角關閉（X）時縮到右下角系統匣背景執行（右鍵系統匣圖示可完全結束）"
+            if HAS_TRAY
+            else "系統匣背景執行（未安裝 pystray / pillow，僅於打包版 .exe 自動啟用）"
+        )
+        self.chk_tray = ttk.Checkbutton(
+            tray_row,
+            text=chk_text,
+            variable=self.var_minimize_to_tray,
+            state="normal" if HAS_TRAY else "disabled",
+        )
+        self.chk_tray.pack(side="left")
+
+        # Action buttons row
         btn_row1 = tk.Frame(cfg_card, bg=BG_CARD)
         btn_row1.pack(fill="x")
 
         self._make_button(btn_row1, "儲存並套用", self._on_save_apply, bg="#2563EB", hover="#1D4ED8").pack(
             side="left", padx=(0, 8)
         )
-        self.btn_test = self._make_button(btn_row1, "測試 Discord 通知", self._on_test_discord, bg="#059669", hover="#047857")
+        self.btn_test = self._make_button(
+            btn_row1, "測試 Discord 通知", self._on_test_discord, bg="#059669", hover="#047857"
+        )
         self.btn_test.pack(side="left", padx=(0, 8))
-        self.btn_toggle_srv = self._make_button(btn_row1, "停止監控", self._on_toggle_server, bg="#475569", hover="#334155")
-        self.btn_toggle_srv.pack(side="left")
+        self.btn_toggle_srv = self._make_button(
+            btn_row1, "停止監控", self._on_toggle_server, bg="#475569", hover="#334155"
+        )
+        self.btn_toggle_srv.pack(side="left", padx=(0, 8))
+        self._make_button(btn_row1, "結束程式", self._quit_app, bg="#991B1B", hover="#7F1D1D").pack(side="right")
 
         # Tampermonkey helper row
         tm_card = tk.Frame(outer, bg=BG_CARD, padx=16, pady=10, highlightthickness=1, highlightbackground=BORDER)
@@ -278,7 +341,7 @@ class SaoQueueNotifierApp:
         )
         self.log_box = ScrolledText(
             log_card,
-            height=9,
+            height=8,
             bg=BG_INPUT,
             fg="#CBD5E1",
             relief="flat",
@@ -287,6 +350,75 @@ class SaoQueueNotifierApp:
             wrap="word",
         )
         self.log_box.pack(fill="both", expand=True)
+
+    def _setup_tray(self):
+        if not HAS_TRAY:
+            return
+        try:
+            menu = pystray.Menu(
+                pystray.MenuItem("顯示主視窗", self._on_tray_show, default=True),
+                pystray.MenuItem(lambda _item: self.tray_status_text, None, enabled=False),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem(
+                    lambda _item: "停止監控" if (self.server and self.server.running) else "啟動監控",
+                    self._on_tray_toggle_server,
+                ),
+                pystray.MenuItem("結束程式", self._on_tray_quit),
+            )
+            self._tray_color_cache = AMBER
+            self.tray_icon = pystray.Icon(
+                "sao-queue-notifier",
+                create_tray_image(AMBER),
+                "SAO 練功排隊通知器｜啟動中",
+                menu,
+            )
+            self.tray_icon.run_detached()
+        except Exception as e:
+            self.tray_icon = None
+            self._append_log(f"[系統匣初始化略過] {e}")
+
+    def _on_tray_show(self, _icon=None, _item=None):
+        self.ui_queue.put(("tray_show", None))
+
+    def _on_tray_toggle_server(self, _icon=None, _item=None):
+        self.ui_queue.put(("tray_toggle_server", None))
+
+    def _on_tray_quit(self, _icon=None, _item=None):
+        self.ui_queue.put(("tray_quit", None))
+
+    def _hide_to_tray(self):
+        if not self.tray_icon:
+            return
+        self.root.withdraw()
+        if not self._tray_hint_shown:
+            self._tray_hint_shown = True
+            self._append_log("[系統匣] 已縮到右下角背景執行；點擊圖示可還原，右鍵可結束程式")
+            try:
+                self.tray_icon.notify(
+                    "程式仍在右下角背景監控，點一下圖示可還原，右鍵可結束。",
+                    "SAO 練功排隊通知器",
+                )
+            except Exception:
+                pass
+
+    def _restore_from_tray(self):
+        self.root.deiconify()
+        self.root.state("normal")
+        self.root.lift()
+        self.root.focus_force()
+
+    def _update_tray_appearance(self, dot_color: str, status_text: str, tooltip: str):
+        self.tray_status_text = status_text
+        if not self.tray_icon:
+            return
+        try:
+            self.tray_icon.title = tooltip[:120]
+            if dot_color != self._tray_color_cache:
+                self._tray_color_cache = dot_color
+                self.tray_icon.icon = create_tray_image(dot_color)
+            self.tray_icon.update_menu()
+        except Exception:
+            pass
 
     def _load_form_from_config(self):
         c = self.config
@@ -297,6 +429,7 @@ class SaoQueueNotifierApp:
         self.var_threshold.set(str(c.alert_threshold))
         self.var_stale.set(str(c.stale_timeout_sec))
         self.var_port.set(str(c.port))
+        self.var_minimize_to_tray.set(bool(c.minimize_to_tray))
 
     def _read_config_from_form(self) -> BotConfig | None:
         try:
@@ -322,6 +455,7 @@ class SaoQueueNotifierApp:
             stale_timeout_sec=stale,
             finish_confirm_sec=self.config.finish_confirm_sec,
             tz_offset_hours=self.config.tz_offset_hours,
+            minimize_to_tray=bool(self.var_minimize_to_tray.get()),
         ).sanitized()
 
     def _toggle_webhook_visibility(self):
@@ -345,6 +479,8 @@ class SaoQueueNotifierApp:
         self.ui_queue.put(("snapshot", snap))
 
     def _poll_ui_queue(self):
+        if self._is_quitting:
+            return
         try:
             while True:
                 kind, payload = self.ui_queue.get_nowait()
@@ -359,9 +495,17 @@ class SaoQueueNotifierApp:
                         messagebox.showinfo("測試成功", "已送出測試通知，請檢查你的 Discord 頻道！")
                     else:
                         messagebox.showerror("測試失敗", msg)
+                elif kind == "tray_show":
+                    self._restore_from_tray()
+                elif kind == "tray_toggle_server":
+                    self._on_toggle_server()
+                elif kind == "tray_quit":
+                    self._quit_app()
+                    return
         except queue.Empty:
             pass
-        self.root.after(150, self._poll_ui_queue)
+        if not self._is_quitting:
+            self.root.after(150, self._poll_ui_queue)
 
     def _render_snapshot(self, snap: dict):
         clients = snap.get("active_clients", 0)
@@ -373,15 +517,34 @@ class SaoQueueNotifierApp:
 
         if not self.server or not self.server.running:
             self.status_badge.configure(text="● 已停止", fg=RED)
+            tray_color = RED
+            tray_status = "目前狀態：監控已停止"
+            tray_tip = "SAO 練功排隊通知器｜已停止"
         elif clients > 0:
             self.status_badge.configure(text=f"● 瀏覽器已連線（{clients}）", fg=GREEN)
+            tray_color = GREEN
+            tray_status = "目前狀態：已連線（未排隊）"
+            tray_tip = "SAO 練功排隊通知器｜已連線（未排隊）"
         else:
             self.status_badge.configure(text=f"● 等待瀏覽器連線（:{self.config.port}）", fg=AMBER)
+            tray_color = AMBER
+            tray_status = "目前狀態：等待瀏覽器連線"
+            tray_tip = f"SAO 練功排隊通知器｜等待瀏覽器連線 (:{self.config.port})"
 
         if mode == "maintenance":
             self.lbl_pos.configure(text="伺服器維護／更新中", fg=PURPLE)
+            if self.server and self.server.running:
+                tray_color = PURPLE
+                tray_status = "目前狀態：伺服器維護／更新中"
+                tray_tip = "SAO 練功排隊通知器｜伺服器維護／更新中"
         elif mode == "queuing" and pos is not None:
-            self.lbl_pos.configure(text=f"第 {pos} 位", fg=AMBER if pos <= self.config.alert_threshold else ACCENT)
+            is_low = pos <= self.config.alert_threshold
+            self.lbl_pos.configure(text=f"第 {pos} 位", fg=AMBER if is_low else ACCENT)
+            if self.server and self.server.running:
+                tray_color = AMBER if is_low else ACCENT
+                next_brief = f"下次：{next_pos}" if next_pos is not None else "待完成"
+                tray_status = f"目前狀態：第 {pos} 位（{next_brief}）"
+                tray_tip = f"SAO 練功排隊通知器｜第 {pos} 位（{next_brief}）"
         elif clients > 0:
             self.lbl_pos.configure(text="目前未排隊", fg=GREEN)
         else:
@@ -408,6 +571,8 @@ class SaoQueueNotifierApp:
         else:
             self.lbl_eta.configure(text="推進速度／預估時間：樣本累積中")
 
+        self._update_tray_appearance(tray_color, tray_status, tray_tip)
+
     def _start_server(self):
         if self.server and self.server.running:
             return
@@ -425,13 +590,21 @@ class SaoQueueNotifierApp:
             self.server = None
             self.status_badge.configure(text=f"● 埠號 {self.config.port} 被佔用", fg=RED)
             self.btn_toggle_srv.configure(text="啟動監控", bg="#2563EB")
-            self._append_log(f"[啟動失敗] 無法監聽 127.0.0.1:{self.config.port}（{e}）。請確認是否已有 Docker 或另一個視窗正在執行。")
+            self._update_tray_appearance(
+                RED,
+                f"目前狀態：埠號 {self.config.port} 被佔用",
+                f"SAO 練功排隊通知器｜埠號 {self.config.port} 被佔用",
+            )
+            self._append_log(
+                f"[啟動失敗] 無法監聽 127.0.0.1:{self.config.port}（{e}）。請確認是否已有 Docker 或另一個視窗正在執行。"
+            )
 
     def _stop_server(self):
         if self.server:
             self.server.stop()
         self.btn_toggle_srv.configure(text="啟動監控", bg="#2563EB")
         self.status_badge.configure(text="● 已停止", fg=RED)
+        self._update_tray_appearance(RED, "目前狀態：監控已停止", "SAO 練功排隊通知器｜已停止")
 
     def _on_toggle_server(self):
         if self.server and self.server.running:
@@ -499,10 +672,28 @@ class SaoQueueNotifierApp:
         except Exception as e:
             messagebox.showerror("讀取失敗", f"無法讀取油猴腳本：{e}\n可改用「一鍵安裝油猴腳本」從 GitHub 取得。")
 
-    def _on_close(self):
+    def _on_window_close_request(self):
+        if self.tray_icon and self.var_minimize_to_tray.get():
+            self._hide_to_tray()
+            return
+        self._quit_app()
+
+    def _quit_app(self):
+        if self._is_quitting:
+            return
+        self._is_quitting = True
         if self.server and self.server.running:
             self.server.stop()
-        self.root.destroy()
+        if self.tray_icon:
+            try:
+                self.tray_icon.stop()
+            except Exception:
+                pass
+            self.tray_icon = None
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
 
 def main():

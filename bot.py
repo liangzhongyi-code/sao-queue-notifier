@@ -83,6 +83,7 @@ class BotConfig:
     stale_timeout_sec: int = 180
     finish_confirm_sec: int = 8
     tz_offset_hours: float = 8.0
+    minimize_to_tray: bool = True
 
     def sanitized(self) -> "BotConfig":
         mode = (self.report_mode or "milestone").strip().lower()
@@ -99,6 +100,7 @@ class BotConfig:
             stale_timeout_sec=max(30, int(self.stale_timeout_sec)),
             finish_confirm_sec=max(0, int(self.finish_confirm_sec)),
             tz_offset_hours=float(self.tz_offset_hours),
+            minimize_to_tray=bool(self.minimize_to_tray),
         )
 
     @classmethod

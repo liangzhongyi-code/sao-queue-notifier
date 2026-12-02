@@ -33,11 +33,13 @@ class TestSaoQueueNotifier(unittest.TestCase):
                 discord_webhook_url="https://discord.com/api/webhooks/1/abc",
                 discord_mention="123456789012345678",
                 report_mode="milestone",
+                minimize_to_tray=False,
             )
             cfg.save_file(cfg_path)
             loaded = bot.BotConfig.load_file(cfg_path)
             self.assertEqual(loaded.discord_mention, "<@123456789012345678>")
             self.assertEqual(loaded.report_mode, "milestone")
+            self.assertFalse(loaded.minimize_to_tray)
 
             events = []
             tracker = bot.QueueTracker(
