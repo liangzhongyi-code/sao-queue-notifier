@@ -20,6 +20,7 @@ except ImportError:
     ImageDraw = None
     HAS_TRAY = False
 
+APP_VERSION = "v1.1.1"
 USERSCRIPT_RAW_URL = (
     "https://raw.githubusercontent.com/liangzhongyi-code/sao-queue-notifier/main/tampermonkey/sao-queue-reporter.user.js"
 )
@@ -65,9 +66,9 @@ def create_tray_image(dot_color: str = ACCENT):
 class SaoQueueNotifierApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("SAO 練功排隊通知器")
-        self.root.geometry("700x790")
-        self.root.minsize(640, 710)
+        self.root.title(f"SAO 練功排隊通知器 {APP_VERSION}")
+        self.root.geometry("700x805")
+        self.root.minsize(640, 725)
         self.root.configure(bg=BG_MAIN)
 
         self.app_dir = get_app_dir()
@@ -272,15 +273,23 @@ class SaoQueueNotifierApp:
         self.var_port = tk.StringVar()
 
         for label_text, var in [
-            ("定時秒數", self.var_interval),
-            ("緊急提醒門檻", self.var_threshold),
-            ("斷線逾時(秒)", self.var_stale),
-            ("本機埠號", self.var_port),
+            ("定時秒數(預設60)", self.var_interval),
+            ("緊急提醒門檻(預設10)", self.var_threshold),
+            ("斷線逾時秒(預設180)", self.var_stale),
+            ("本機埠號(預設18765)", self.var_port),
         ]:
             col = tk.Frame(num_row, bg=BG_CARD)
             col.pack(side="left", fill="x", expand=True, padx=(0, 8))
             tk.Label(col, text=label_text, bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 9)).pack(anchor="w")
             self._make_entry(col, var, width=10).pack(fill="x", pady=(3, 0), ipady=4)
+
+        tk.Label(
+            cfg_card,
+            text="※ 本機埠號預設為 18765（需與油猴腳本一致），一般情況無需修改；留空按儲存會自動恢復預設值。",
+            bg=BG_CARD,
+            fg=FG_MUTED,
+            font=("Microsoft JhengHei UI", 8),
+        ).pack(anchor="w", pady=(0, 8))
 
         # Tray option checkbox
         self.var_minimize_to_tray = tk.BooleanVar(value=True)
@@ -444,7 +453,7 @@ class SaoQueueNotifierApp:
         mention_norm = normalize_mention(self.var_mention.get())
         self.var_mention.set(mention_norm)
 
-        return BotConfig(
+        cfg = BotConfig(
             host="127.0.0.1",
             port=port,
             discord_webhook_url=self.var_webhook.get().strip(),
@@ -457,6 +466,12 @@ class SaoQueueNotifierApp:
             tz_offset_hours=self.config.tz_offset_hours,
             minimize_to_tray=bool(self.var_minimize_to_tray.get()),
         ).sanitized()
+
+        self.var_port.set(str(cfg.port))
+        self.var_interval.set(str(cfg.report_interval_sec))
+        self.var_threshold.set(str(cfg.alert_threshold))
+        self.var_stale.set(str(cfg.stale_timeout_sec))
+        return cfg
 
     def _toggle_webhook_visibility(self):
         self.webhook_visible = not self.webhook_visible
