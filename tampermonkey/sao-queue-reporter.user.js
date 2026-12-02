@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         SAO 練功排隊通知器 (本機 -> Discord)
 // @namespace    https://github.com/liangzhongyi-code/sao-queue-notifier
-// @version      1.2.0
-// @description  自動讀取 Snored Art Online 練功排隊順位與角色發呆警告，透過本機 WebSocket 回報給 Windows 桌面版或 Docker 機器人並推播至 Discord
+// @version      1.2.1
+// @description  自動讀取 Snored Art Online 練功排隊順位、角色發呆訊息與「我還在」確認彈窗，透過本機 WebSocket 回報並推播至 Discord
 // @match        https://dev-sao.potato-proxy.com/*
 // @downloadURL  https://raw.githubusercontent.com/liangzhongyi-code/sao-queue-notifier/main/tampermonkey/sao-queue-reporter.user.js
 // @updateURL    https://raw.githubusercontent.com/liangzhongyi-code/sao-queue-notifier/main/tampermonkey/sao-queue-reporter.user.js
@@ -22,6 +22,7 @@
 
   const IDLE_REGEX = /(?:離線太久|角色開始發呆|開始發呆|閒置過久|即將被踢)/;
   const IDLE_COUNT_REGEX = /(?:離線太久，角色開始發呆|角色開始發呆|離線太久)/g;
+  const STILL_HERE_REGEX = /我還在/;
 
   if (typeof window.__stopQueueReporter === "function") {
     window.__stopQueueReporter();
@@ -42,6 +43,7 @@
   let lastIdleTriggerTs = 0;
   let lastIdleCount = 0;
   let baselineInitialized = false;
+  let stillHereVisible = false;
 
   const countIdleMatches = (text) => (text.match(IDLE_COUNT_REGEX) || []).length;
 
@@ -50,6 +52,27 @@
     const idx = clean.search(IDLE_REGEX);
     if (idx < 0) return clean.slice(0, 120);
     return clean.slice(Math.max(0, idx - 10), idx + 80).trim();
+  };
+
+  const isElementVisible = (el) => {
+    if (!el || !el.isConnected) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+
+  const findStillHereButtonText = () => {
+    const candidates = document.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"]');
+    for (const el of candidates) {
+      const label = ((el.innerText || el.textContent || el.value || "") + "").replace(/\s+/g, " ").trim();
+      if (label && label.length <= 30 && STILL_HERE_REGEX.test(label) && isElementVisible(el)) {
+        return label;
+      }
+    }
+    return "";
   };
 
   const recordIdleEvent = (snippet) => {
@@ -62,7 +85,22 @@
     return true;
   };
 
+  const checkStillHerePopup = () => {
+    const btnLabel = findStillHereButtonText();
+    if (btnLabel) {
+      if (!stillHereVisible) {
+        stillHereVisible = true;
+        return recordIdleEvent(`偵測到「${btnLabel}」確認彈窗，請立即切回遊戲點擊！`);
+      }
+    } else {
+      stillHereVisible = false;
+    }
+    return false;
+  };
+
   const readState = () => {
+    checkStillHerePopup();
+
     const full = (document.body?.innerText || "").replace(/\s+/g, " ").trim();
     const currentIdleCount = countIdleMatches(full);
     if (!baselineInitialized) {
@@ -162,6 +200,11 @@
   };
 
   const handleMutations = (mutations) => {
+    if (checkStillHerePopup()) {
+      send("idle");
+      return;
+    }
+
     let newIdleSnippet = "";
     for (const mut of mutations) {
       if (mut.type === "childList" && mut.addedNodes.length > 0) {
