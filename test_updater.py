@@ -1,6 +1,8 @@
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -106,10 +108,45 @@ class TestUpdater(unittest.TestCase):
         script = updater.build_windows_updater_script(
             4321, r"C:\Users\測試\SAOQueueNotifier.exe", r"C:\Users\測試\SAOQueueNotifier.exe.new"
         )
-        self.assertIn("chcp 65001", script)
-        self.assertIn("set PID=4321", script)
-        self.assertIn('move /Y "%SOURCE%" "%TARGET%"', script)
-        self.assertIn('start "" "%TARGET%"', script)
+        self.assertIn("$pidToWait = 4321", script)
+        self.assertIn("Move-Item -LiteralPath $source -Destination $target -Force", script)
+        self.assertIn("Start-Process -FilePath $target", script)
+        self.assertNotIn("find /I", script)
+
+        if sys.platform.startswith("win"):
+            with tempfile.TemporaryDirectory(prefix="sao_測試_") as tmpdir:
+                target = os.path.join(tmpdir, "SAOQueueNotifier.exe")
+                source = os.path.join(tmpdir, "SAOQueueNotifier.exe.new")
+                ps1 = os.path.join(tmpdir, "run_update.ps1")
+                with open(target, "wb") as f:
+                    f.write(b"OLD")
+                with open(source, "wb") as f:
+                    f.write(b"NEW_VERSION_DATA")
+                # 使用不存在的 PID 模擬剛退出的程式，實跑 PowerShell 替換與自刪
+                ps_content = updater.build_windows_updater_script(999999, target, source, launch_after=False)
+                with open(ps1, "w", encoding="utf-8-sig") as f:
+                    f.write(ps_content)
+                res = subprocess.run(
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        ps1,
+                    ],
+                    capture_output=True,
+                    timeout=15,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                self.assertEqual(res.returncode, 0)
+                with open(target, "rb") as f:
+                    self.assertEqual(f.read(), b"NEW_VERSION_DATA")
+                self.assertFalse(os.path.exists(source))
+                self.assertFalse(os.path.exists(ps1))
 
     def test_mention_validation_and_single_instance(self):
         self.assertEqual(win_utils.validate_mention_input("")[0], "empty")

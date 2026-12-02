@@ -1139,8 +1139,10 @@ class SaoQueueNotifierApp:
                     new_exe_path = payload
                     self._append_log("[更新] 下載並驗證完成，即將套用新版並自動重啟...")
                     try:
+                        # 先釋放單實例鎖與連接埠，再啟動背景替換腳本並立即結束本行程
+                        self._release_runtime_resources()
                         launch_windows_self_update(new_exe_path, sys.executable)
-                        self._quit_app()
+                        self._quit_app(force_exit=True)
                         return
                     except Exception as e:
                         self._reset_update_buttons()
@@ -1497,10 +1499,7 @@ class SaoQueueNotifierApp:
             return
         self._quit_app()
 
-    def _quit_app(self):
-        if self._is_quitting:
-            return
-        self._is_quitting = True
+    def _release_runtime_resources(self):
         if self.server and self.server.running:
             self.server.stop()
         if self.tray_icon:
@@ -1511,10 +1510,18 @@ class SaoQueueNotifierApp:
             self.tray_icon = None
         if self.instance_guard:
             self.instance_guard.release()
+
+    def _quit_app(self, force_exit: bool = False):
+        if self._is_quitting:
+            return
+        self._is_quitting = True
+        self._release_runtime_resources()
         try:
             self.root.destroy()
         except Exception:
             pass
+        if force_exit:
+            os._exit(0)
 
 
 def main():

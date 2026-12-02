@@ -7,7 +7,7 @@ import tempfile
 import urllib.error
 import urllib.request
 
-APP_VERSION = "v1.4.1"
+APP_VERSION = "v1.4.2"
 GITHUB_REPO = "liangzhongyi-code/sao-queue-notifier"
 GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 EXPECTED_ASSET_NAME = "SAOQueueNotifier.exe"
@@ -162,38 +162,42 @@ def clean_restart_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     return cleaned
 
 
-def build_windows_updater_script(pid: int, current_exe: str, new_exe: str) -> str:
-    cur_escaped = current_exe.replace('"', "")
-    new_escaped = new_exe.replace('"', "")
+def _ps_single_quote(text: str) -> str:
+    return text.replace("'", "''")
+
+
+def build_windows_updater_script(pid: int, current_exe: str, new_exe: str, launch_after: bool = True) -> str:
+    """
+    產生無黑窗、免依賴 find/tasklist 的 PowerShell 自動替換腳本。
+    """
+    cur_q = _ps_single_quote(current_exe)
+    new_q = _ps_single_quote(new_exe)
+    launch_block = (
+        "if (Test-Path -LiteralPath $target) {\r\n"
+        "    Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target)\r\n"
+        "}\r\n"
+        if launch_after
+        else ""
+    )
     return (
-        "@echo off\r\n"
-        "chcp 65001 >NUL\r\n"
-        "setlocal\r\n"
-        f"set PID={int(pid)}\r\n"
-        f'set "TARGET={cur_escaped}"\r\n'
-        f'set "SOURCE={new_escaped}"\r\n'
-        "set RETRIES=0\r\n"
-        ":WAIT_EXIT\r\n"
-        'tasklist /FI "PID eq %PID%" 2>NUL | find /I "%PID%" >NUL\r\n'
-        "if not errorlevel 1 (\r\n"
-        "  set /a RETRIES+=1\r\n"
-        "  if %RETRIES% GEQ 25 goto REPLACE\r\n"
-        "  timeout /t 1 /nobreak >NUL\r\n"
-        "  goto WAIT_EXIT\r\n"
-        ")\r\n"
-        ":REPLACE\r\n"
-        "set MOVE_TRIES=0\r\n"
-        ":TRY_MOVE\r\n"
-        'move /Y "%SOURCE%" "%TARGET%" >NUL 2>&1\r\n'
-        "if errorlevel 1 (\r\n"
-        "  set /a MOVE_TRIES+=1\r\n"
-        "  if %MOVE_TRIES% GEQ 12 goto LAUNCH\r\n"
-        "  timeout /t 1 /nobreak >NUL\r\n"
-        "  goto TRY_MOVE\r\n"
-        ")\r\n"
-        ":LAUNCH\r\n"
-        'start "" "%TARGET%"\r\n'
-        'del "%~f0" >NUL 2>&1\r\n'
+        "$ErrorActionPreference = 'SilentlyContinue'\r\n"
+        f"$pidToWait = {int(pid)}\r\n"
+        f"$target = '{cur_q}'\r\n"
+        f"$source = '{new_q}'\r\n"
+        "try {\r\n"
+        "    $proc = Get-Process -Id $pidToWait -ErrorAction Stop\r\n"
+        "    $proc.WaitForExit(15000) | Out-Null\r\n"
+        "} catch {}\r\n"
+        "for ($i = 0; $i -lt 30; $i++) {\r\n"
+        "    Start-Sleep -Milliseconds 400\r\n"
+        "    if (-not (Test-Path -LiteralPath $source)) { break }\r\n"
+        "    try {\r\n"
+        "        Move-Item -LiteralPath $source -Destination $target -Force -ErrorAction Stop\r\n"
+        "        break\r\n"
+        "    } catch {}\r\n"
+        "}\r\n"
+        f"{launch_block}"
+        "Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n"
     )
 
 
@@ -203,24 +207,39 @@ def launch_windows_self_update(new_exe_path: str, current_exe_path: str | None =
 
     target_exe = os.path.abspath(current_exe_path or sys.executable)
     source_exe = os.path.abspath(new_exe_path)
-    script_content = build_windows_updater_script(os.getpid(), target_exe, source_exe)
+    script_content = build_windows_updater_script(os.getpid(), target_exe, source_exe, launch_after=True)
 
-    fd, bat_path = tempfile.mkstemp(prefix="sao_queue_updater_", suffix=".bat")
+    fd, ps1_path = tempfile.mkstemp(prefix="sao_queue_updater_", suffix=".ps1")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        # 使用 utf-8-sig（帶 BOM）確保 Windows PowerShell 5.1 正確解析中文路徑
+        with os.fdopen(fd, "w", encoding="utf-8-sig") as f:
             f.write(script_content)
     except Exception:
         try:
-            os.remove(bat_path)
+            os.remove(ps1_path)
         except Exception:
             pass
         raise
 
-    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    # 僅使用 CREATE_NO_WINDOW（不可與 DETACHED_PROCESS 併用，否則子程序會彈出黑窗）
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     subprocess.Popen(
-        ["cmd.exe", "/c", bat_path],
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            ps1_path,
+        ],
         cwd=os.path.dirname(target_exe),
         env=clean_restart_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         creationflags=creation_flags,
         close_fds=True,
     )
