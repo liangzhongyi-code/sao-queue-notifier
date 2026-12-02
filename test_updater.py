@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import updater
+import win_utils
 
 
 class FakeResponse:
@@ -109,6 +110,24 @@ class TestUpdater(unittest.TestCase):
         self.assertIn("set PID=4321", script)
         self.assertIn('move /Y "%SOURCE%" "%TARGET%"', script)
         self.assertIn('start "" "%TARGET%"', script)
+
+    def test_mention_validation_and_single_instance(self):
+        self.assertEqual(win_utils.validate_mention_input("")[0], "empty")
+        self.assertEqual(win_utils.validate_mention_input("123456789012345678")[0], "ok")
+        self.assertEqual(win_utils.validate_mention_input("<@123456789012345678>")[0], "ok")
+        self.assertEqual(win_utils.validate_mention_input("@here")[0], "ok")
+        self.assertEqual(win_utils.validate_mention_input("dorncy")[0], "warn")
+        self.assertEqual(win_utils.validate_mention_input("@dorncy")[0], "warn")
+
+        g1 = win_utils.SingleInstanceGuard("Local\\SAOQueueNotifierUnitTestMutex")
+        g2 = win_utils.SingleInstanceGuard("Local\\SAOQueueNotifierUnitTestMutex")
+        self.assertTrue(g1.acquire())
+        try:
+            self.assertFalse(g2.acquire())
+        finally:
+            g1.release()
+        self.assertTrue(g2.acquire())
+        g2.release()
 
 
 if __name__ == "__main__":

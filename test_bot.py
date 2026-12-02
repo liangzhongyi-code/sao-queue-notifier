@@ -323,10 +323,12 @@ class TestSaoQueueNotifier(unittest.TestCase):
             port = probe.getsockname()[1]
             probe.close()
 
+            focused = []
             server = bot.QueueBotServer(
                 config=bot.BotConfig(host="127.0.0.1", port=port),
                 status_file=os.path.join(tmpdir, "status.json"),
                 notifier=lambda **kw: events.append(kw) or True,
+                on_focus=lambda: focused.append(True),
             )
             server.start()
             try:
@@ -364,6 +366,13 @@ class TestSaoQueueNotifier(unittest.TestCase):
                 self.assertEqual(body["latest"]["pos"], 222)
                 self.assertEqual(body["next_notify_pos"], 200)
                 self.assertEqual(len(events), 1)
+
+                s3 = socket.create_connection(("127.0.0.1", port), timeout=3)
+                s3.sendall(f"GET /focus HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("ascii"))
+                resp3 = s3.recv(4096).decode("utf-8")
+                s3.close()
+                self.assertIn("200 OK", resp3)
+                self.assertEqual(len(focused), 1)
             finally:
                 server.stop()
 

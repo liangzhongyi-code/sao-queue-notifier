@@ -980,8 +980,10 @@ class QueueBotServer:
         logger=None,
         on_change=None,
         on_alert=None,
+        on_focus=None,
     ):
         self.config = config.sanitized()
+        self.on_focus = on_focus
         self.tracker = QueueTracker(
             config=self.config,
             status_file=status_file,
@@ -1106,12 +1108,19 @@ class QueueBotServer:
                     send_http_json(conn, 200, "OK", {"ok": True, "mode": self.tracker.mode})
                 elif path == "/status":
                     send_http_json(conn, 200, "OK", self.tracker.get_snapshot())
+                elif path == "/focus":
+                    if self.on_focus:
+                        try:
+                            self.on_focus()
+                        except Exception:
+                            pass
+                    send_http_json(conn, 200, "OK", {"ok": True, "focused": True})
                 else:
                     send_http_json(
                         conn,
                         200,
                         "OK",
-                        {"ok": True, "ws": True, "endpoints": ["/health", "/status"]},
+                        {"ok": True, "ws": True, "endpoints": ["/health", "/status", "/focus"]},
                     )
                 return
 

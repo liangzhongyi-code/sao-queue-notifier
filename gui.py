@@ -1,3 +1,4 @@
+import argparse
 import os
 import queue
 import sys
@@ -9,6 +10,14 @@ import webbrowser
 
 from bot import BotConfig, QueueBotServer, format_duration, normalize_mention, send_test_notification
 from updater import APP_VERSION, check_latest_release, download_update_exe, launch_windows_self_update
+from win_utils import (
+    SingleInstanceGuard,
+    apply_dark_titlebar,
+    is_autostart_enabled,
+    notify_existing_instance_focus,
+    set_autostart,
+    validate_mention_input,
+)
 
 try:
     import pystray
@@ -26,17 +35,21 @@ USERSCRIPT_RAW_URL = (
 )
 REPO_URL = "https://github.com/liangzhongyi-code/sao-queue-notifier"
 
-BG_MAIN = "#0F172A"
-BG_CARD = "#1E293B"
-BG_INPUT = "#0B1220"
+# SAO 黑曜石 + 青藍 HUD 配色
+BG_MAIN = "#090E1A"
+BG_CARD = "#111A2E"
+BG_INPUT = "#0A101F"
+BG_BANNER = "#064E3B"
 FG_TEXT = "#F1F5F9"
 FG_MUTED = "#94A3B8"
+TEAL = "#2DD4BF"
 ACCENT = "#38BDF8"
 GREEN = "#34D399"
 AMBER = "#FBBF24"
 RED = "#F87171"
 PURPLE = "#C084FC"
-BORDER = "#334155"
+BORDER = "#1F304D"
+BORDER_INPUT = "#243656"
 
 
 def get_app_dir() -> str:
@@ -50,25 +63,268 @@ def get_resource_path(rel_path: str) -> str:
     return os.path.join(base, rel_path)
 
 
-def create_tray_image(dot_color: str = ACCENT):
+def draw_rounded_rect(canvas: tk.Canvas, x1, y1, x2, y2, r=12, **kwargs):
+    r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
+    points = [
+        x1 + r, y1,
+        x2 - r, y1,
+        x2, y1,
+        x2, y1 + r,
+        x2, y2 - r,
+        x2, y2,
+        x2 - r, y2,
+        x1 + r, y2,
+        x1, y2,
+        x1, y2 - r,
+        x1, y1 + r,
+        x1, y1,
+    ]
+    return canvas.create_polygon(points, smooth=True, splinesteps=24, **kwargs)
+
+
+class RoundedCard(tk.Frame):
+    def __init__(
+        self,
+        parent,
+        bg=BG_CARD,
+        parent_bg=BG_MAIN,
+        border=BORDER,
+        radius=14,
+        padx=15,
+        pady=13,
+        accent_top: str | None = None,
+    ):
+        super().__init__(parent, bg=parent_bg, bd=0, highlightthickness=0)
+        self._bg = bg
+        self._border = border
+        self._radius = radius
+        self._accent_top = accent_top
+
+        self._canvas = tk.Canvas(self, bg=parent_bg, bd=0, highlightthickness=0)
+        self._canvas.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+        tk.Misc.lower(self._canvas)
+
+        self.body = tk.Frame(self, bg=bg, bd=0, highlightthickness=0)
+        self.body.pack(fill="both", expand=True, padx=padx, pady=pady)
+
+        self._canvas.bind("<Configure>", self._redraw)
+
+    def _redraw(self, event=None):
+        w = self._canvas.winfo_width()
+        h = self._canvas.winfo_height()
+        if w < 4 or h < 4:
+            return
+        self._canvas.delete("all")
+        draw_rounded_rect(
+            self._canvas, 1, 1, w - 1, h - 1, r=self._radius, fill=self._bg, outline=self._border, width=1.2
+        )
+        if self._accent_top:
+            self._canvas.create_line(
+                self._radius + 2, 2, w - self._radius - 2, 2, fill=self._accent_top, width=2
+            )
+
+
+class RoundedButton(tk.Canvas):
+    def __init__(
+        self,
+        parent,
+        text: str,
+        command,
+        bg="#0D9488",
+        hover="#0F766E",
+        fg="#FFFFFF",
+        parent_bg=BG_CARD,
+        radius=9,
+        height=32,
+        padx=14,
+        font=("Microsoft JhengHei UI", 9, "bold"),
+        state="normal",
+    ):
+        self._text = text
+        self._command = command
+        self._bg = bg
+        self._hover = hover
+        self._fg = fg
+        self._parent_bg = parent_bg
+        self._radius = radius
+        self._height = height
+        self._padx = padx
+        self._font = font
+        self._state = state
+        self._hovered = False
+
+        super().__init__(
+            parent,
+            height=height,
+            bg=parent_bg,
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2" if state == "normal" else "arrow",
+        )
+        self._sync_width()
+        self.bind("<Configure>", lambda _e: self._redraw())
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonRelease-1>", self._on_click)
+
+    def _estimate_width(self) -> int:
+        # 粗估中英文寬度，並加上左右 padding
+        units = 0.0
+        for ch in self._text:
+            units += 1.75 if ord(ch) > 127 else 0.92
+        return max(56, int(units * 7.8) + self._padx * 2)
+
+    def _sync_width(self):
+        super().configure(width=self._estimate_width())
+
+    def _redraw(self):
+        w = self.winfo_width()
+        h = self.winfo_height()
+        if w < 4 or h < 4:
+            w = self._estimate_width()
+            h = self._height
+        self.delete("all")
+        if self._state == "disabled":
+            fill = "#1E293B"
+            fg = "#64748B"
+            outline = "#334155"
+        else:
+            fill = self._hover if self._hovered else self._bg
+            fg = self._fg
+            outline = ""
+        draw_rounded_rect(self, 1, 1, w - 1, h - 1, r=self._radius, fill=fill, outline=outline)
+        self.create_text(w / 2, h / 2, text=self._text, fill=fg, font=self._font)
+
+    def _on_enter(self, _event=None):
+        if self._state != "disabled":
+            self._hovered = True
+            self._redraw()
+
+    def _on_leave(self, _event=None):
+        self._hovered = False
+        self._redraw()
+
+    def _on_click(self, event):
+        if self._state == "disabled":
+            return
+        if 0 <= event.x <= self.winfo_width() and 0 <= event.y <= self.winfo_height():
+            if self._command:
+                self._command()
+
+    def configure(self, **kwargs):
+        dirty = False
+        if "text" in kwargs:
+            self._text = kwargs.pop("text")
+            self._sync_width()
+            dirty = True
+        if "bg" in kwargs:
+            self._bg = kwargs.pop("bg")
+            dirty = True
+        if "hover" in kwargs:
+            self._hover = kwargs.pop("hover")
+            dirty = True
+        if "activebackground" in kwargs:
+            self._hover = kwargs.pop("activebackground")
+            dirty = True
+        if "fg" in kwargs:
+            self._fg = kwargs.pop("fg")
+            dirty = True
+        if "state" in kwargs:
+            self._state = kwargs.pop("state")
+            super().configure(cursor="hand2" if self._state == "normal" else "arrow")
+            if self._state == "disabled":
+                self._hovered = False
+            dirty = True
+        if kwargs:
+            super().configure(**kwargs)
+        if dirty:
+            self._redraw()
+
+    config = configure
+
+
+class RoundedPill(tk.Canvas):
+    def __init__(self, parent, text: str, fg=AMBER, bg=BG_CARD, border=BORDER, parent_bg=BG_MAIN):
+        self._text = text
+        self._fg = fg
+        self._bg = bg
+        self._border = border
+        self._font = ("Microsoft JhengHei UI", 9, "bold")
+        super().__init__(parent, height=28, bg=parent_bg, bd=0, highlightthickness=0)
+        self._sync_width()
+        self.bind("<Configure>", lambda _e: self._redraw())
+
+    def _estimate_width(self) -> int:
+        units = sum(1.75 if ord(ch) > 127 else 0.92 for ch in self._text)
+        return max(92, int(units * 7.6) + 22)
+
+    def _sync_width(self):
+        super().configure(width=self._estimate_width())
+
+    def _redraw(self):
+        w = self.winfo_width()
+        h = self.winfo_height()
+        if w < 4 or h < 4:
+            w = self._estimate_width()
+            h = 28
+        self.delete("all")
+        draw_rounded_rect(self, 1, 1, w - 1, h - 1, r=13, fill=self._bg, outline=self._border, width=1)
+        self.create_text(w / 2, h / 2, text=self._text, fill=self._fg, font=self._font)
+
+    def set_status(self, text: str, fg: str):
+        self._text = text
+        self._fg = fg
+        self._sync_width()
+        self._redraw()
+
+
+class RoundedProgressBar(tk.Canvas):
+    def __init__(self, parent, bg=BG_CARD):
+        super().__init__(parent, height=10, bg=bg, bd=0, highlightthickness=0)
+        self._ratio = 0.0
+        self._fill_color = TEAL
+        self.bind("<Configure>", lambda _e: self._redraw())
+
+    def set_progress(self, ratio: float, color: str = TEAL):
+        self._ratio = max(0.0, min(1.0, float(ratio)))
+        self._fill_color = color
+        self._redraw()
+
+    def _redraw(self):
+        w = self.winfo_width()
+        h = self.winfo_height()
+        if w < 8 or h < 4:
+            return
+        self.delete("all")
+        draw_rounded_rect(self, 0, 1, w, h - 1, r=4, fill=BG_INPUT, outline=BORDER_INPUT, width=1)
+        if self._ratio > 0.01:
+            fill_w = max(10, int(w * self._ratio))
+            draw_rounded_rect(self, 1, 2, min(w - 1, fill_w), h - 2, r=3, fill=self._fill_color, outline="")
+
+
+def create_tray_image(dot_color: str = TEAL):
     if not HAS_TRAY:
         return None
     size = 64
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle((2, 2, size - 3, size - 3), radius=14, fill="#0F172A", outline="#475569", width=3)
-    draw.ellipse((14, 14, size - 15, size - 15), fill=dot_color)
-    draw.ellipse((24, 24, size - 25, size - 25), fill="#0F172A")
-    draw.ellipse((27, 27, size - 28, size - 28), fill="#F8FAFC")
+    # 圓角深海黑曜石外框 + 青藍光環 + 極簡劍形 + 右上狀態光點
+    draw.rounded_rectangle((2, 2, size - 3, size - 3), radius=15, fill="#0B1120", outline="#2DD4BF", width=2)
+    draw.arc((11, 11, size - 12, size - 12), start=45, end=315, fill="#38BDF8", width=4)
+    draw.line((22, 42, 43, 21), fill="#F8FAFC", width=5)
+    draw.line((19, 34, 30, 45), fill="#2DD4BF", width=4)
+    draw.line((16, 48, 22, 42), fill="#38BDF8", width=4)
+    draw.ellipse((43, 9, 55, 21), fill=dot_color, outline="#0B1120", width=1)
     return img
 
 
 class SaoQueueNotifierApp:
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, start_minimized: bool = False, instance_guard: SingleInstanceGuard | None = None):
         self.root = root
+        self.instance_guard = instance_guard
         self.root.title(f"SAO 練功排隊通知器 {APP_VERSION}")
-        self.root.geometry("700x805")
-        self.root.minsize(640, 725)
+        self.root.geometry("740x860")
+        self.root.minsize(680, 770)
         self.root.configure(bg=BG_MAIN)
 
         self.app_dir = get_app_dir()
@@ -79,6 +335,7 @@ class SaoQueueNotifierApp:
         self.server: QueueBotServer | None = None
         self.ui_queue: queue.Queue = queue.Queue()
         self.webhook_visible = False
+        self._logo_photo = None
 
         self.tray_icon = None
         self.tray_status_text = "目前狀態：啟動中..."
@@ -88,15 +345,34 @@ class SaoQueueNotifierApp:
         self._update_info: dict | None = None
         self._update_busy = False
 
+        self._apply_window_icon()
         self._setup_styles()
         self._build_ui()
         self._load_form_from_config()
         self._setup_tray()
+        apply_dark_titlebar(self.root)
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_window_close_request)
         self.root.after(150, self._poll_ui_queue)
         self.root.after(200, self._start_server)
         self.root.after(2500, lambda: self._check_updates(manual=False))
+        if start_minimized and self.tray_icon:
+            self.root.after(250, self._hide_to_tray)
+
+    def _apply_window_icon(self):
+        ico_path = get_resource_path(os.path.join("assets", "app.ico"))
+        png_path = get_resource_path(os.path.join("assets", "logo.png"))
+        if os.path.exists(ico_path):
+            try:
+                self.root.iconbitmap(ico_path)
+            except Exception:
+                pass
+        if os.path.exists(png_path):
+            try:
+                self._logo_photo = tk.PhotoImage(file=png_path)
+                self.root.iconphoto(True, self._logo_photo)
+            except Exception:
+                self._logo_photo = None
 
     def _setup_styles(self):
         style = ttk.Style()
@@ -105,41 +381,21 @@ class SaoQueueNotifierApp:
         except Exception:
             pass
         style.configure("TFrame", background=BG_MAIN)
-        style.configure("Card.TFrame", background=BG_CARD)
         style.configure("TLabel", background=BG_MAIN, foreground=FG_TEXT, font=("Microsoft JhengHei UI", 10))
-        style.configure("Card.TLabel", background=BG_CARD, foreground=FG_TEXT, font=("Microsoft JhengHei UI", 10))
-        style.configure("Muted.TLabel", background=BG_CARD, foreground=FG_MUTED, font=("Microsoft JhengHei UI", 9))
         style.configure(
             "TRadiobutton",
             background=BG_CARD,
             foreground=FG_TEXT,
-            font=("Microsoft JhengHei UI", 10),
+            font=("Microsoft JhengHei UI", 9),
         )
-        style.map("TRadiobutton", background=[("active", BG_CARD)], foreground=[("active", ACCENT)])
+        style.map("TRadiobutton", background=[("active", BG_CARD)], foreground=[("active", TEAL)])
         style.configure(
             "TCheckbutton",
             background=BG_CARD,
             foreground=FG_TEXT,
             font=("Microsoft JhengHei UI", 9),
         )
-        style.map("TCheckbutton", background=[("active", BG_CARD)], foreground=[("active", ACCENT)])
-
-    def _make_button(self, parent, text, command, bg="#2563EB", hover="#1D4ED8", fg="#FFFFFF"):
-        return tk.Button(
-            parent,
-            text=text,
-            command=command,
-            bg=bg,
-            fg=fg,
-            activebackground=hover,
-            activeforeground=fg,
-            relief="flat",
-            bd=0,
-            padx=12,
-            pady=7,
-            cursor="hand2",
-            font=("Microsoft JhengHei UI", 9, "bold"),
-        )
+        style.map("TCheckbutton", background=[("active", BG_CARD)], foreground=[("active", TEAL)])
 
     def _make_entry(self, parent, textvariable, show="", width=None):
         return tk.Entry(
@@ -149,11 +405,11 @@ class SaoQueueNotifierApp:
             width=width,
             bg=BG_INPUT,
             fg=FG_TEXT,
-            insertbackground=FG_TEXT,
+            insertbackground=TEAL,
             relief="flat",
             highlightthickness=1,
-            highlightbackground=BORDER,
-            highlightcolor=ACCENT,
+            highlightbackground=BORDER_INPUT,
+            highlightcolor=TEAL,
             font=("Consolas", 10),
         )
 
@@ -163,70 +419,104 @@ class SaoQueueNotifierApp:
 
         # Header
         header = tk.Frame(outer, bg=BG_MAIN)
-        header.pack(fill="x", pady=(0, 12))
+        header.pack(fill="x", pady=(0, 10))
 
+        title_wrap = tk.Frame(header, bg=BG_MAIN)
+        title_wrap.pack(side="left")
+        if self._logo_photo is not None:
+            tk.Label(title_wrap, image=self._logo_photo, bg=BG_MAIN).pack(side="left", padx=(0, 10))
         tk.Label(
-            header,
+            title_wrap,
             text="SAO 練功排隊通知器",
             bg=BG_MAIN,
             fg=FG_TEXT,
             font=("Microsoft JhengHei UI", 15, "bold"),
         ).pack(side="left")
+        tk.Label(
+            title_wrap,
+            text=APP_VERSION,
+            bg="#13253D",
+            fg=TEAL,
+            padx=7,
+            pady=2,
+            font=("Consolas", 9, "bold"),
+        ).pack(side="left", padx=(8, 0))
 
         if HAS_TRAY:
-            self._make_button(
-                header, "縮到右下角", self._hide_to_tray, bg="#334155", hover="#475569"
-            ).pack(side="right", padx=(8, 0))
+            RoundedButton(
+                header,
+                "縮到右下角",
+                self._hide_to_tray,
+                bg="#1E293B",
+                hover="#334155",
+                parent_bg=BG_MAIN,
+                height=30,
+                padx=11,
+            ).pack(side="right", padx=(6, 0))
 
-        self.btn_update = self._make_button(
-            header, "檢查更新", self._on_manual_check_update, bg="#334155", hover="#475569"
-        )
-        self.btn_update.pack(side="right", padx=(8, 0))
-
-        self.status_badge = tk.Label(
+        self.btn_update = RoundedButton(
             header,
-            text="● 啟動中...",
-            bg=BG_CARD,
-            fg=AMBER,
-            padx=10,
-            pady=4,
-            font=("Microsoft JhengHei UI", 9, "bold"),
+            "檢查更新",
+            self._on_manual_check_update,
+            bg="#1E293B",
+            hover="#334155",
+            parent_bg=BG_MAIN,
+            height=30,
+            padx=11,
         )
+        self.btn_update.pack(side="right", padx=(6, 0))
+
+        self.status_badge = RoundedPill(header, "● 啟動中...", fg=AMBER, bg=BG_CARD, border=BORDER, parent_bg=BG_MAIN)
         self.status_badge.pack(side="right")
 
         # Update Banner (hidden until a newer release is found)
-        self.update_banner = tk.Frame(
-            outer, bg="#064E3B", padx=14, pady=9, highlightthickness=1, highlightbackground="#10B981"
+        self.update_banner = RoundedCard(
+            outer, bg=BG_BANNER, parent_bg=BG_MAIN, border="#10B981", radius=12, padx=14, pady=9
         )
         self.lbl_update_banner = tk.Label(
-            self.update_banner,
+            self.update_banner.body,
             text="",
-            bg="#064E3B",
+            bg=BG_BANNER,
             fg="#ECFDF5",
             font=("Microsoft JhengHei UI", 9, "bold"),
         )
         self.lbl_update_banner.pack(side="left")
-        self._make_button(
-            self.update_banner, "開啟下載頁", self._on_open_release_page, bg="#065F46", hover="#047857"
+        RoundedButton(
+            self.update_banner.body,
+            "開啟下載頁",
+            self._on_open_release_page,
+            bg="#065F46",
+            hover="#047857",
+            parent_bg=BG_BANNER,
+            height=28,
+            padx=10,
         ).pack(side="right", padx=(8, 0))
-        self.btn_apply_update = self._make_button(
-            self.update_banner, "一鍵更新並重啟", self._on_apply_update, bg="#10B981", hover="#059669", fg="#022C22"
+        self.btn_apply_update = RoundedButton(
+            self.update_banner.body,
+            "一鍵更新並重啟",
+            self._on_apply_update,
+            bg="#10B981",
+            hover="#059669",
+            fg="#022C22",
+            parent_bg=BG_BANNER,
+            height=28,
+            padx=12,
         )
         self.btn_apply_update.pack(side="right")
 
-        # Live Status Card
-        self.status_card = tk.Frame(outer, bg=BG_CARD, padx=16, pady=14, highlightthickness=1, highlightbackground=BORDER)
+        # Live Status Card (with SAO teal accent line + progress bar)
+        self.status_card = RoundedCard(outer, accent_top=TEAL, radius=14, padx=18, pady=14)
         self.status_card.pack(fill="x", pady=(0, 12))
-        status_card = self.status_card
+        sc = self.status_card.body
 
-        top_row = tk.Frame(status_card, bg=BG_CARD)
+        top_row = tk.Frame(sc, bg=BG_CARD)
         top_row.pack(fill="x")
 
         left_stat = tk.Frame(top_row, bg=BG_CARD)
         left_stat.pack(side="left", anchor="w")
         tk.Label(left_stat, text="目前排隊順位", bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 9)).pack(anchor="w")
         self.lbl_pos = tk.Label(
-            left_stat, text="等待連線中", bg=BG_CARD, fg=ACCENT, font=("Microsoft JhengHei UI", 22, "bold")
+            left_stat, text="等待連線中", bg=BG_CARD, fg=TEAL, font=("Microsoft JhengHei UI", 23, "bold")
         )
         self.lbl_pos.pack(anchor="w")
 
@@ -237,13 +527,24 @@ class SaoQueueNotifierApp:
         )
         self.lbl_next.pack(anchor="e")
         self.lbl_eta = tk.Label(
-            right_stat, text="推進速度／預估時間：計算中", bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 9)
+            right_stat, text="推進速度／預估時間：樣本累積中", bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 9)
         )
         self.lbl_eta.pack(anchor="e", pady=(4, 0))
 
+        # Queue Progress Bar row
+        prog_wrap = tk.Frame(sc, bg=BG_CARD)
+        prog_wrap.pack(fill="x", pady=(10, 0))
+        self.lbl_prog = tk.Label(
+            prog_wrap, text="本次排隊進度：等待中", bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 8)
+        )
+        self.lbl_prog.pack(anchor="w", pady=(0, 4))
+        self.progress_bar = RoundedProgressBar(prog_wrap, bg=BG_CARD)
+        self.progress_bar.pack(fill="x")
+
         # Settings Card
-        cfg_card = tk.Frame(outer, bg=BG_CARD, padx=16, pady=14, highlightthickness=1, highlightbackground=BORDER)
-        cfg_card.pack(fill="x", pady=(0, 12))
+        cfg_card_wrap = RoundedCard(outer, radius=14, padx=18, pady=14)
+        cfg_card_wrap.pack(fill="x", pady=(0, 12))
+        cfg_card = cfg_card_wrap.body
 
         tk.Label(
             cfg_card, text="Discord 與通知設定", bg=BG_CARD, fg=FG_TEXT, font=("Microsoft JhengHei UI", 11, "bold")
@@ -258,21 +559,30 @@ class SaoQueueNotifierApp:
         self.var_webhook = tk.StringVar()
         self.ent_webhook = self._make_entry(wh_row, self.var_webhook, show="*")
         self.ent_webhook.pack(side="left", fill="x", expand=True, ipady=5)
-        self.btn_toggle_wh = self._make_button(
-            wh_row, "顯示", self._toggle_webhook_visibility, bg="#334155", hover="#475569"
+        self.btn_toggle_wh = RoundedButton(
+            wh_row, "顯示", self._toggle_webhook_visibility, bg="#1E293B", hover="#334155", height=30, padx=12
         )
         self.btn_toggle_wh.pack(side="left", padx=(8, 0))
 
-        # Mention row
+        # Mention row + live validation hint
         tk.Label(
             cfg_card,
-            text="提醒對象（選填：貼 18 位 Discord 使用者 ID 會自動轉成 <@ID> 響鈴，或填 @here）",
+            text="提醒對象（選填）",
             bg=BG_CARD,
             fg=FG_MUTED,
             font=("Microsoft JhengHei UI", 9),
         ).pack(anchor="w")
         self.var_mention = tk.StringVar()
-        self._make_entry(cfg_card, self.var_mention).pack(fill="x", pady=(3, 10), ipady=5)
+        self.var_mention.trace_add("write", lambda *_args: self._refresh_mention_hint())
+        self._make_entry(cfg_card, self.var_mention).pack(fill="x", pady=(3, 2), ipady=5)
+        self.lbl_mention_hint = tk.Label(
+            cfg_card,
+            text="",
+            bg=BG_CARD,
+            fg=FG_MUTED,
+            font=("Microsoft JhengHei UI", 8),
+        )
+        self.lbl_mention_hint.pack(anchor="w", pady=(0, 9))
 
         # Mode row
         tk.Label(cfg_card, text="通知模式", bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 9)).pack(anchor="w")
@@ -294,7 +604,7 @@ class SaoQueueNotifierApp:
 
         # Numeric fields row
         num_row = tk.Frame(cfg_card, bg=BG_CARD)
-        num_row.pack(fill="x", pady=(0, 10))
+        num_row.pack(fill="x", pady=(0, 4))
 
         self.var_interval = tk.StringVar()
         self.var_threshold = tk.StringVar()
@@ -318,31 +628,43 @@ class SaoQueueNotifierApp:
             bg=BG_CARD,
             fg=FG_MUTED,
             font=("Microsoft JhengHei UI", 8),
-        ).pack(anchor="w", pady=(0, 8))
+        ).pack(anchor="w", pady=(2, 8))
 
-        # Tray & idle alert option checkboxes
+        # Checkboxes: tray, idle alert, autostart
         self.var_minimize_to_tray = tk.BooleanVar(value=True)
         self.var_idle_alert = tk.BooleanVar(value=True)
-        tray_row = tk.Frame(cfg_card, bg=BG_CARD)
-        tray_row.pack(fill="x", pady=(0, 6))
-        chk_text = (
-            "按右上角關閉（X）時縮到右下角系統匣背景執行（右鍵系統匣圖示可完全結束）"
+        self.var_autostart = tk.BooleanVar(value=is_autostart_enabled())
+
+        chk_grid = tk.Frame(cfg_card, bg=BG_CARD)
+        chk_grid.pack(fill="x", pady=(0, 12))
+
+        chk_row1 = tk.Frame(chk_grid, bg=BG_CARD)
+        chk_row1.pack(fill="x", pady=(0, 4))
+        chk_tray_text = (
+            "按 X 關閉時縮到右下角背景執行"
             if HAS_TRAY
-            else "系統匣背景執行（未安裝 pystray / pillow，僅於打包版 .exe 自動啟用）"
+            else "系統匣背景執行（僅打包版 .exe 啟用）"
         )
-        self.chk_tray = ttk.Checkbutton(
-            tray_row,
-            text=chk_text,
+        ttk.Checkbutton(
+            chk_row1,
+            text=chk_tray_text,
             variable=self.var_minimize_to_tray,
             state="normal" if HAS_TRAY else "disabled",
-        )
-        self.chk_tray.pack(side="left")
+        ).pack(side="left")
 
-        idle_row = tk.Frame(cfg_card, bg=BG_CARD)
-        idle_row.pack(fill="x", pady=(0, 12))
         ttk.Checkbutton(
-            idle_row,
-            text="啟用角色發呆警告（偵測到「離線太久，角色開始發呆...」時立即通知避免 3 分鐘後被踢）",
+            chk_row1,
+            text="開機自動啟動（自動縮在右下角待命）",
+            variable=self.var_autostart,
+            command=self._on_toggle_autostart,
+            state="normal" if sys.platform.startswith("win") else "disabled",
+        ).pack(side="left", padx=(18, 0))
+
+        chk_row2 = tk.Frame(chk_grid, bg=BG_CARD)
+        chk_row2.pack(fill="x")
+        ttk.Checkbutton(
+            chk_row2,
+            text="啟用角色發呆防踢警告（偵測到「開始發呆」或「我還在」彈窗時立即通知）",
             variable=self.var_idle_alert,
         ).pack(side="left")
 
@@ -350,22 +672,25 @@ class SaoQueueNotifierApp:
         btn_row1 = tk.Frame(cfg_card, bg=BG_CARD)
         btn_row1.pack(fill="x")
 
-        self._make_button(btn_row1, "儲存並套用", self._on_save_apply, bg="#2563EB", hover="#1D4ED8").pack(
-            side="left", padx=(0, 8)
-        )
-        self.btn_test = self._make_button(
-            btn_row1, "測試 Discord 通知", self._on_test_discord, bg="#059669", hover="#047857"
+        RoundedButton(
+            btn_row1, "儲存並套用", self._on_save_apply, bg="#0D9488", hover="#0F766E"
+        ).pack(side="left", padx=(0, 8))
+        self.btn_test = RoundedButton(
+            btn_row1, "測試 Discord 通知", self._on_test_discord, bg="#2563EB", hover="#1D4ED8"
         )
         self.btn_test.pack(side="left", padx=(0, 8))
-        self.btn_toggle_srv = self._make_button(
-            btn_row1, "停止監控", self._on_toggle_server, bg="#475569", hover="#334155"
+        self.btn_toggle_srv = RoundedButton(
+            btn_row1, "停止監控", self._on_toggle_server, bg="#334155", hover="#475569"
         )
         self.btn_toggle_srv.pack(side="left", padx=(0, 8))
-        self._make_button(btn_row1, "結束程式", self._quit_app, bg="#991B1B", hover="#7F1D1D").pack(side="right")
+        RoundedButton(
+            btn_row1, "結束程式", self._quit_app, bg="#991B1B", hover="#7F1D1D"
+        ).pack(side="right")
 
-        # Tampermonkey helper row
-        tm_card = tk.Frame(outer, bg=BG_CARD, padx=16, pady=10, highlightthickness=1, highlightbackground=BORDER)
-        tm_card.pack(fill="x", pady=(0, 12))
+        # Tampermonkey helper card
+        tm_card_wrap = RoundedCard(outer, radius=14, padx=16, pady=10)
+        tm_card_wrap.pack(fill="x", pady=(0, 12))
+        tm_card = tm_card_wrap.body
         tk.Label(
             tm_card,
             text="瀏覽器端：需安裝 Tampermonkey 並裝入回報腳本（只需裝一次）",
@@ -373,30 +698,65 @@ class SaoQueueNotifierApp:
             fg=FG_MUTED,
             font=("Microsoft JhengHei UI", 9),
         ).pack(side="left")
-        self._make_button(tm_card, "複製油猴腳本", self._on_copy_userscript, bg="#334155", hover="#475569").pack(
-            side="right", padx=(8, 0)
-        )
-        self._make_button(tm_card, "一鍵安裝油猴腳本", self._on_open_userscript, bg="#0284C7", hover="#0369A1").pack(
-            side="right"
-        )
+        RoundedButton(
+            tm_card, "複製油猴腳本", self._on_copy_userscript, bg="#1E293B", hover="#334155", height=30, padx=11
+        ).pack(side="right", padx=(8, 0))
+        RoundedButton(
+            tm_card, "一鍵安裝油猴腳本", self._on_open_userscript, bg="#0284C7", hover="#0369A1", height=30, padx=11
+        ).pack(side="right")
 
         # Log panel
-        log_card = tk.Frame(outer, bg=BG_CARD, padx=12, pady=10, highlightthickness=1, highlightbackground=BORDER)
-        log_card.pack(fill="both", expand=True)
-        tk.Label(log_card, text="即時執行紀錄", bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 9)).pack(
-            anchor="w", pady=(0, 6)
-        )
+        log_card_wrap = RoundedCard(outer, radius=14, padx=14, pady=10)
+        log_card_wrap.pack(fill="both", expand=True)
+        log_card = log_card_wrap.body
+
+        log_hdr = tk.Frame(log_card, bg=BG_CARD)
+        log_hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(log_hdr, text="即時執行紀錄", bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 9)).pack(side="left")
+        RoundedButton(
+            log_hdr, "清空", self._clear_logs, bg="#1E293B", hover="#334155", height=24, padx=10, radius=7
+        ).pack(side="right")
+
         self.log_box = ScrolledText(
             log_card,
             height=8,
             bg=BG_INPUT,
             fg="#CBD5E1",
             relief="flat",
+            highlightthickness=1,
+            highlightbackground=BORDER_INPUT,
             font=("Consolas", 9),
             state="disabled",
             wrap="word",
         )
         self.log_box.pack(fill="both", expand=True)
+        self.log_box.tag_configure("info", foreground="#CBD5E1")
+        self.log_box.tag_configure("milestone", foreground=ACCENT)
+        self.log_box.tag_configure("success", foreground=GREEN)
+        self.log_box.tag_configure("warn", foreground=AMBER)
+        self.log_box.tag_configure("danger", foreground=RED)
+        self.log_box.tag_configure("maint", foreground=PURPLE)
+        self.log_box.tag_configure("update", foreground=TEAL)
+
+    def _refresh_mention_hint(self):
+        level, text = validate_mention_input(self.var_mention.get())
+        color = FG_MUTED if level == "empty" else (GREEN if level == "ok" else AMBER)
+        prefix = "" if level == "empty" else ("✓ " if level == "ok" else "⚠ ")
+        self.lbl_mention_hint.configure(text=prefix + text, fg=color)
+
+    def _on_toggle_autostart(self):
+        desired = bool(self.var_autostart.get())
+        ok, msg = set_autostart(desired)
+        if not ok:
+            self.var_autostart.set(is_autostart_enabled())
+            messagebox.showerror("設定失敗", msg)
+            return
+        self._append_log(f"[系統] {msg}")
+
+    def _clear_logs(self):
+        self.log_box.configure(state="normal")
+        self.log_box.delete("1.0", "end")
+        self.log_box.configure(state="disabled")
 
     def _setup_tray(self):
         if not HAS_TRAY:
@@ -482,6 +842,7 @@ class SaoQueueNotifierApp:
         self.var_port.set(str(c.port))
         self.var_minimize_to_tray.set(bool(c.minimize_to_tray))
         self.var_idle_alert.set(bool(c.idle_alert_enabled))
+        self._refresh_mention_hint()
 
     def _read_config_from_form(self) -> BotConfig | None:
         try:
@@ -523,9 +884,25 @@ class SaoQueueNotifierApp:
         self.ent_webhook.configure(show="" if self.webhook_visible else "*")
         self.btn_toggle_wh.configure(text="隱藏" if self.webhook_visible else "顯示")
 
+    def _classify_log_tag(self, text: str) -> str:
+        if any(k in text for k in ("發呆警告", "錯誤", "失敗", "超過時限", "被佔用", "已斷線")):
+            return "danger"
+        if any(k in text for k in ("維護", "更新中")):
+            return "maint"
+        if any(k in text for k in ("排隊完成", "已連線", "已恢復", "更新完成", "維護／更新已結束")):
+            return "success"
+        if any(k in text for k in ("即將排到", "系統匣", "尚未設定")):
+            return "warn"
+        if "[更新]" in text:
+            return "update"
+        if "推播通知" in text:
+            return "milestone"
+        return "info"
+
     def _append_log(self, text: str):
+        tag = self._classify_log_tag(text)
         self.log_box.configure(state="normal")
-        self.log_box.insert("end", text + "\n")
+        self.log_box.insert("end", text + "\n", tag)
         line_count = int(self.log_box.index("end-1c").split(".")[0])
         if line_count > 300:
             self.log_box.delete("1.0", f"{line_count - 250}.0")
@@ -540,6 +917,9 @@ class SaoQueueNotifierApp:
 
     def _enqueue_urgent_alert(self, title: str, message: str):
         self.ui_queue.put(("urgent_alert", (title, message)))
+
+    def _enqueue_focus(self):
+        self.ui_queue.put(("tray_show", None))
 
     def _poll_ui_queue(self):
         if self._is_quitting:
@@ -609,45 +989,64 @@ class SaoQueueNotifierApp:
     def _render_snapshot(self, snap: dict):
         clients = snap.get("active_clients", 0)
         mode = snap.get("mode", "idle")
+        first = snap.get("first") or {}
         latest = snap.get("latest") or {}
         pos = latest.get("pos")
+        first_pos = first.get("pos")
         next_pos = snap.get("next_notify_pos")
         metrics = snap.get("metrics") or {}
 
         if not self.server or not self.server.running:
-            self.status_badge.configure(text="● 已停止", fg=RED)
+            self.status_badge.set_status("● 已停止", RED)
             tray_color = RED
             tray_status = "目前狀態：監控已停止"
             tray_tip = "SAO 練功排隊通知器｜已停止"
         elif clients > 0:
-            self.status_badge.configure(text=f"● 瀏覽器已連線（{clients}）", fg=GREEN)
+            self.status_badge.set_status(f"● 瀏覽器已連線（{clients}）", GREEN)
             tray_color = GREEN
             tray_status = "目前狀態：已連線（未排隊）"
             tray_tip = "SAO 練功排隊通知器｜已連線（未排隊）"
         else:
-            self.status_badge.configure(text=f"● 等待瀏覽器連線（:{self.config.port}）", fg=AMBER)
+            self.status_badge.set_status(f"● 等待瀏覽器連線（:{self.config.port}）", AMBER)
             tray_color = AMBER
             tray_status = "目前狀態：等待瀏覽器連線"
             tray_tip = f"SAO 練功排隊通知器｜等待瀏覽器連線 (:{self.config.port})"
 
         if mode == "maintenance":
             self.lbl_pos.configure(text="伺服器維護／更新中", fg=PURPLE)
+            self.lbl_prog.configure(text="本次排隊進度：伺服器維護暫停中")
+            self.progress_bar.set_progress(0.0, PURPLE)
             if self.server and self.server.running:
                 tray_color = PURPLE
                 tray_status = "目前狀態：伺服器維護／更新中"
                 tray_tip = "SAO 練功排隊通知器｜伺服器維護／更新中"
         elif mode == "queuing" and pos is not None:
             is_low = pos <= self.config.alert_threshold
-            self.lbl_pos.configure(text=f"第 {pos} 位", fg=AMBER if is_low else ACCENT)
+            self.lbl_pos.configure(text=f"第 {pos} 位", fg=AMBER if is_low else TEAL)
+            if first_pos and first_pos > 0:
+                advanced = max(0, first_pos - pos)
+                ratio = max(0.03, min(1.0, advanced / first_pos))
+                pct = int(round((advanced / first_pos) * 100))
+                self.lbl_prog.configure(
+                    text=f"本次排隊進度：第 {first_pos} → {pos} 位（已前進 {advanced} 位，{pct}%）"
+                )
+                self.progress_bar.set_progress(ratio, AMBER if is_low else TEAL)
+            else:
+                self.lbl_prog.configure(text=f"本次排隊進度：目前第 {pos} 位")
+                self.progress_bar.set_progress(0.05, TEAL)
             if self.server and self.server.running:
-                tray_color = AMBER if is_low else ACCENT
+                tray_color = AMBER if is_low else TEAL
                 next_brief = f"下次：{next_pos}" if next_pos is not None else "待完成"
                 tray_status = f"目前狀態：第 {pos} 位（{next_brief}）"
                 tray_tip = f"SAO 練功排隊通知器｜第 {pos} 位（{next_brief}）"
         elif clients > 0:
             self.lbl_pos.configure(text="目前未排隊", fg=GREEN)
+            self.lbl_prog.configure(text="本次排隊進度：目前遊戲中（無排隊）")
+            self.progress_bar.set_progress(1.0, GREEN)
         else:
             self.lbl_pos.configure(text="等待連線中", fg=FG_MUTED)
+            self.lbl_prog.configure(text="本次排隊進度：等待瀏覽器連線")
+            self.progress_bar.set_progress(0.0, TEAL)
 
         if mode == "maintenance":
             self.lbl_next.configure(text="下次預計通知：伺服器開機時")
@@ -681,29 +1080,30 @@ class SaoQueueNotifierApp:
             logger=self._enqueue_log,
             on_change=self._enqueue_snapshot,
             on_alert=self._enqueue_urgent_alert,
+            on_focus=self._enqueue_focus,
         )
         try:
             self.server.start()
-            self.btn_toggle_srv.configure(text="停止監控", bg="#475569")
+            self.btn_toggle_srv.configure(text="停止監控", bg="#334155", hover="#475569")
             self._render_snapshot(self.server.tracker.get_snapshot())
         except OSError as e:
             self.server = None
-            self.status_badge.configure(text=f"● 埠號 {self.config.port} 被佔用", fg=RED)
-            self.btn_toggle_srv.configure(text="啟動監控", bg="#2563EB")
+            self.status_badge.set_status(f"● 埠號 {self.config.port} 被佔用", RED)
+            self.btn_toggle_srv.configure(text="啟動監控", bg="#0D9488", hover="#0F766E")
             self._update_tray_appearance(
                 RED,
                 f"目前狀態：埠號 {self.config.port} 被佔用",
                 f"SAO 練功排隊通知器｜埠號 {self.config.port} 被佔用",
             )
             self._append_log(
-                f"[啟動失敗] 無法監聽 127.0.0.1:{self.config.port}（{e}）。請確認是否已有 Docker 或另一個視窗正在執行。"
+                f"[啟動失敗] 無法監聽 127.0.0.1:{self.config.port}（{e}）。請確認是否已有 Docker 或其他程式佔用此埠。"
             )
 
     def _stop_server(self):
         if self.server:
             self.server.stop()
-        self.btn_toggle_srv.configure(text="啟動監控", bg="#2563EB")
-        self.status_badge.configure(text="● 已停止", fg=RED)
+        self.btn_toggle_srv.configure(text="啟動監控", bg="#0D9488", hover="#0F766E")
+        self.status_badge.set_status("● 已停止", RED)
         self._update_tray_appearance(RED, "目前狀態：監控已停止", "SAO 練功排隊通知器｜已停止")
 
     def _on_toggle_server(self):
@@ -785,10 +1185,10 @@ class SaoQueueNotifierApp:
         self._update_busy = False
         if self._update_info and self._update_info.get("has_update"):
             ver = self._update_info["latest_version"]
-            self.btn_update.configure(state="normal", text=f"更新至 {ver}", bg="#059669", activebackground="#047857")
+            self.btn_update.configure(state="normal", text=f"更新至 {ver}", bg="#059669", hover="#047857")
             self.btn_apply_update.configure(state="normal", text="一鍵更新並重啟")
         else:
-            self.btn_update.configure(state="normal", text="檢查更新", bg="#334155", activebackground="#475569")
+            self.btn_update.configure(state="normal", text="檢查更新", bg="#1E293B", hover="#334155")
             self.btn_apply_update.configure(state="normal", text="一鍵更新並重啟")
 
     def _handle_update_check_result(self, ok: bool, data, manual: bool):
@@ -911,6 +1311,8 @@ class SaoQueueNotifierApp:
             except Exception:
                 pass
             self.tray_icon = None
+        if self.instance_guard:
+            self.instance_guard.release()
         try:
             self.root.destroy()
         except Exception:
@@ -918,8 +1320,25 @@ class SaoQueueNotifierApp:
 
 
 def main():
+    parser = argparse.ArgumentParser(description="SAO 練功排隊通知器 Windows 圖形介面")
+    parser.add_argument("--minimized", action="store_true", help="啟動後直接縮到右下角系統匣")
+    args, _unknown = parser.parse_known_args()
+
+    guard = SingleInstanceGuard()
+    if not guard.acquire():
+        cfg = BotConfig.load_file(os.path.join(get_app_dir(), "config.json"), default_host="127.0.0.1")
+        if not notify_existing_instance_focus(cfg.port):
+            tmp = tk.Tk()
+            tmp.withdraw()
+            messagebox.showinfo(
+                "程式已在執行中",
+                "SAO 練功排隊通知器已在背景執行中！\n請點擊 Windows 右下角系統匣圖示開啟主視窗。",
+            )
+            tmp.destroy()
+        return
+
     root = tk.Tk()
-    SaoQueueNotifierApp(root)
+    SaoQueueNotifierApp(root, start_minimized=args.minimized, instance_guard=guard)
     root.mainloop()
 
 

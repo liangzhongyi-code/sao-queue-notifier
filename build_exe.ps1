@@ -12,7 +12,10 @@ python -m PyInstaller `
     --onefile `
     --windowed `
     --name "SAOQueueNotifier" `
+    --icon "assets\app.ico" `
     --hidden-import pystray._win32 `
+    --add-data "assets\app.ico;assets" `
+    --add-data "assets\logo.png;assets" `
     --add-data "tampermonkey\sao-queue-reporter.user.js;tampermonkey" `
     gui.py
 
