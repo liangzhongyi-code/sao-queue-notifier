@@ -84,6 +84,8 @@ class BotConfig:
     finish_confirm_sec: int = 8
     tz_offset_hours: float = 8.0
     minimize_to_tray: bool = True
+    idle_alert_enabled: bool = True
+    idle_alert_cooldown_sec: int = 20
 
     def sanitized(self) -> "BotConfig":
         mode = (self.report_mode or "milestone").strip().lower()
@@ -101,10 +103,13 @@ class BotConfig:
             finish_confirm_sec=max(0, int(self.finish_confirm_sec)),
             tz_offset_hours=float(self.tz_offset_hours),
             minimize_to_tray=bool(self.minimize_to_tray),
+            idle_alert_enabled=bool(self.idle_alert_enabled),
+            idle_alert_cooldown_sec=max(5, int(self.idle_alert_cooldown_sec)),
         )
 
     @classmethod
     def from_env(cls) -> "BotConfig":
+        idle_env = os.getenv("IDLE_ALERT_ENABLED", "true").strip().lower()
         return cls(
             host=os.getenv("HOST", "0.0.0.0"),
             port=int(os.getenv("PORT", "18765")),
@@ -116,6 +121,8 @@ class BotConfig:
             stale_timeout_sec=int(os.getenv("STALE_TIMEOUT_SEC", "180")),
             finish_confirm_sec=int(os.getenv("FINISH_CONFIRM_SEC", "8")),
             tz_offset_hours=float(os.getenv("TZ_OFFSET_HOURS", "8")),
+            idle_alert_enabled=idle_env not in ("0", "false", "no", "off"),
+            idle_alert_cooldown_sec=int(os.getenv("IDLE_ALERT_COOLDOWN_SEC", "20")),
         ).sanitized()
 
     @classmethod
@@ -287,12 +294,14 @@ class QueueTracker:
         notifier=None,
         logger=None,
         on_change=None,
+        on_alert=None,
     ):
         self.config = (config or BotConfig.from_env()).sanitized()
         self.status_file = status_file
         self.notifier = notifier
         self.logger = logger
         self.on_change = on_change
+        self.on_alert = on_alert
         self.lock = threading.Lock()
         self.active_clients = 0
         self.mode = "idle"  # "idle" | "queuing" | "maintenance"
@@ -310,6 +319,9 @@ class QueueTracker:
         self.none_since: float | None = None
         self.maintenance_since: float | None = None
         self.recovery_since: float | None = None
+        self.last_idle_event_id: str = ""
+        self.last_idle_alert_ts: float = 0.0
+        self.last_idle_alert_iso: str | None = None
         self._save_state_locked()
 
     def _log(self, msg: str):
@@ -418,6 +430,7 @@ class QueueTracker:
             "report_mode": self.config.report_mode,
             "next_notify_pos": self.next_notify_pos,
             "active_clients": self.active_clients,
+            "last_idle_alert_iso": self.last_idle_alert_iso,
             "first": self.first,
             "latest": self.latest,
             "metrics": metrics,
@@ -492,6 +505,8 @@ class QueueTracker:
         raw = str(data.get("raw", "") or "")[:500]
         title = str(data.get("title", "") or "")[:200]
         href = str(data.get("href", "") or "")[:300]
+        idle_event_id = str(data.get("idle_event_id", "") or "").strip()[:120]
+        idle_text = str(data.get("idle_text", "") or "").strip()[:200]
         is_maint = detect_maintenance(raw)
         pos = None if is_maint else parse_pos(data.get("pos"), raw)
 
@@ -505,6 +520,7 @@ class QueueTracker:
         }
 
         notifications: list[tuple] = []
+        urgent_alerts: list[tuple[str, str]] = []
         pos_changed = False
 
         with self.lock:
@@ -700,6 +716,37 @@ class QueueTracker:
                         if now_ts - self.recovery_since >= cfg.finish_confirm_sec:
                             notifications.append(self._finish_maintenance_locked(now_ts, raw, href))
 
+            if idle_event_id and idle_event_id != self.last_idle_event_id:
+                self.last_idle_event_id = idle_event_id
+                if cfg.idle_alert_enabled and (now_ts - self.last_idle_alert_ts) >= cfg.idle_alert_cooldown_sec:
+                    self.last_idle_alert_ts = now_ts
+                    self.last_idle_alert_iso = now_iso
+                    cur_status = (
+                        f"練功排隊 第 **{pos}** 位"
+                        if pos is not None
+                        else ("伺服器維護／更新中" if self.mode == "maintenance" else "目前未排隊（遊戲中）")
+                    )
+                    snippet_txt = idle_text or "離線太久，角色開始發呆..."
+                    notifications.append(
+                        (
+                            "💤 角色發呆警告！3 分鐘內未操作將被踢出",
+                            "偵測到遊戲出現發呆提示，請盡快切回遊戲分頁操作一下，避免 3 分鐘後被踢出！",
+                            COLOR_DANGER,
+                            [
+                                {"name": "偵測訊息", "value": f"`{snippet_txt[:140]}`", "inline": False},
+                                {"name": "目前狀態", "value": cur_status, "inline": True},
+                            ],
+                            True,
+                            href or None,
+                        )
+                    )
+                    urgent_alerts.append(
+                        (
+                            "角色發呆警告！",
+                            f"偵測到「{snippet_txt[:60]}」，請快切回遊戲操作避免 3 分鐘後被踢！",
+                        )
+                    )
+
             self._save_state_locked()
 
         if pos_changed and pos is not None:
@@ -707,6 +754,13 @@ class QueueTracker:
 
         for args in notifications:
             self._dispatch_notification(*args)
+
+        if self.on_alert:
+            for alert_title, alert_msg in urgent_alerts:
+                try:
+                    self.on_alert(alert_title, alert_msg)
+                except Exception:
+                    pass
 
         self._emit_change()
         return {"ok": True, "mode": self.mode, "pos": pos, "ts": now_iso}
@@ -925,6 +979,7 @@ class QueueBotServer:
         notifier=None,
         logger=None,
         on_change=None,
+        on_alert=None,
     ):
         self.config = config.sanitized()
         self.tracker = QueueTracker(
@@ -933,6 +988,7 @@ class QueueBotServer:
             notifier=notifier,
             logger=logger,
             on_change=on_change,
+            on_alert=on_alert,
         )
         self._stop_event = threading.Event()
         self._srv: socket.socket | None = None

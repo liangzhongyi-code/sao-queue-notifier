@@ -232,6 +232,89 @@ class TestSaoQueueNotifier(unittest.TestCase):
             self.assertIn("更新完成", events[-1]["title"])
             self.assertTrue(events[-1]["mention"])
 
+    def test_idle_alert_and_cooldown(self):
+        events = []
+        alerts = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = bot.BotConfig(report_mode="milestone", idle_alert_enabled=True, idle_alert_cooldown_sec=20)
+            tracker = bot.QueueTracker(
+                config=cfg,
+                status_file=os.path.join(tmpdir, "queue_status.json"),
+                notifier=lambda **kw: events.append(kw) or True,
+                on_alert=lambda title, msg: alerts.append((title, msg)),
+            )
+            t = 1_700_000_000.0
+            # Normal game update with no idle event
+            tracker.record_update({"pos": "", "raw": "六頭鎖鏈康尼 Lv2 100%"}, now_ts=t)
+            self.assertEqual(len(events), 0)
+
+            # First idle event -> triggers urgent Discord embed + tray alert
+            t += 10
+            tracker.record_update(
+                {
+                    "pos": "",
+                    "raw": "六頭鎖鏈康尼 Lv2 100%",
+                    "idle_event_id": "sess1-1",
+                    "idle_text": "離線太久，角色開始發呆...",
+                },
+                now_ts=t,
+            )
+            self.assertEqual(len(events), 1)
+            self.assertIn("角色發呆警告", events[-1]["title"])
+            self.assertTrue(events[-1]["mention"])
+            self.assertEqual(len(alerts), 1)
+
+            # Same idle_event_id repeated on heartbeat -> no duplicate
+            t += 30
+            tracker.record_update(
+                {
+                    "pos": "",
+                    "raw": "六頭鎖鏈康尼 Lv2 100%",
+                    "idle_event_id": "sess1-1",
+                    "idle_text": "離線太久，角色開始發呆...",
+                },
+                now_ts=t,
+            )
+            self.assertEqual(len(events), 1)
+
+            # Second idle event within 20s cooldown -> suppressed
+            tracker.record_update(
+                {
+                    "pos": "",
+                    "raw": "六頭鎖鏈康尼 Lv2 100%",
+                    "idle_event_id": "sess1-2",
+                    "idle_text": "離線太久，角色開始發呆...",
+                },
+                now_ts=1_700_000_015.0,
+            )
+            self.assertEqual(len(events), 1)
+
+            # New idle event after cooldown -> triggers again
+            tracker.record_update(
+                {
+                    "pos": "",
+                    "raw": "六頭鎖鏈康尼 Lv2 100%",
+                    "idle_event_id": "sess1-3",
+                    "idle_text": "離線太久，角色開始發呆...",
+                },
+                now_ts=1_700_000_060.0,
+            )
+            self.assertEqual(len(events), 2)
+            self.assertEqual(len(alerts), 2)
+
+            # Disable idle alerts -> suppressed
+            tracker.update_config(bot.BotConfig(idle_alert_enabled=False))
+            tracker.record_update(
+                {
+                    "pos": "",
+                    "raw": "六頭鎖鏈康尼 Lv2 100%",
+                    "idle_event_id": "sess1-4",
+                    "idle_text": "離線太久，角色開始發呆...",
+                },
+                now_ts=1_700_000_120.0,
+            )
+            self.assertEqual(len(events), 2)
+
     def test_server_websocket_and_http(self):
         events = []
         with tempfile.TemporaryDirectory() as tmpdir:

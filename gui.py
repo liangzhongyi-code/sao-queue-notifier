@@ -320,10 +320,11 @@ class SaoQueueNotifierApp:
             font=("Microsoft JhengHei UI", 8),
         ).pack(anchor="w", pady=(0, 8))
 
-        # Tray option checkbox
+        # Tray & idle alert option checkboxes
         self.var_minimize_to_tray = tk.BooleanVar(value=True)
+        self.var_idle_alert = tk.BooleanVar(value=True)
         tray_row = tk.Frame(cfg_card, bg=BG_CARD)
-        tray_row.pack(fill="x", pady=(0, 12))
+        tray_row.pack(fill="x", pady=(0, 6))
         chk_text = (
             "按右上角關閉（X）時縮到右下角系統匣背景執行（右鍵系統匣圖示可完全結束）"
             if HAS_TRAY
@@ -336,6 +337,14 @@ class SaoQueueNotifierApp:
             state="normal" if HAS_TRAY else "disabled",
         )
         self.chk_tray.pack(side="left")
+
+        idle_row = tk.Frame(cfg_card, bg=BG_CARD)
+        idle_row.pack(fill="x", pady=(0, 12))
+        ttk.Checkbutton(
+            idle_row,
+            text="啟用角色發呆警告（偵測到「離線太久，角色開始發呆...」時立即通知避免 3 分鐘後被踢）",
+            variable=self.var_idle_alert,
+        ).pack(side="left")
 
         # Action buttons row
         btn_row1 = tk.Frame(cfg_card, bg=BG_CARD)
@@ -472,6 +481,7 @@ class SaoQueueNotifierApp:
         self.var_stale.set(str(c.stale_timeout_sec))
         self.var_port.set(str(c.port))
         self.var_minimize_to_tray.set(bool(c.minimize_to_tray))
+        self.var_idle_alert.set(bool(c.idle_alert_enabled))
 
     def _read_config_from_form(self) -> BotConfig | None:
         try:
@@ -498,6 +508,8 @@ class SaoQueueNotifierApp:
             finish_confirm_sec=self.config.finish_confirm_sec,
             tz_offset_hours=self.config.tz_offset_hours,
             minimize_to_tray=bool(self.var_minimize_to_tray.get()),
+            idle_alert_enabled=bool(self.var_idle_alert.get()),
+            idle_alert_cooldown_sec=self.config.idle_alert_cooldown_sec,
         ).sanitized()
 
         self.var_port.set(str(cfg.port))
@@ -525,6 +537,9 @@ class SaoQueueNotifierApp:
 
     def _enqueue_snapshot(self, snap: dict):
         self.ui_queue.put(("snapshot", snap))
+
+    def _enqueue_urgent_alert(self, title: str, message: str):
+        self.ui_queue.put(("urgent_alert", (title, message)))
 
     def _poll_ui_queue(self):
         if self._is_quitting:
@@ -579,6 +594,13 @@ class SaoQueueNotifierApp:
                     self._reset_update_buttons()
                     self._append_log(f"[更新失敗] {err_msg}")
                     messagebox.showerror("更新失敗", f"{err_msg}\n\n你也可以點「開啟下載頁」手動下載最新版。")
+                elif kind == "urgent_alert":
+                    alert_title, alert_msg = payload
+                    if self.tray_icon:
+                        try:
+                            self.tray_icon.notify(alert_msg, f"SAO 排隊通知器｜{alert_title}")
+                        except Exception:
+                            pass
         except queue.Empty:
             pass
         if not self._is_quitting:
@@ -658,6 +680,7 @@ class SaoQueueNotifierApp:
             status_file=self.status_path,
             logger=self._enqueue_log,
             on_change=self._enqueue_snapshot,
+            on_alert=self._enqueue_urgent_alert,
         )
         try:
             self.server.start()

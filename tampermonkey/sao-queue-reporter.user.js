@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         SAO 練功排隊通知器 (本機 -> Discord)
 // @namespace    https://github.com/liangzhongyi-code/sao-queue-notifier
-// @version      1.1.0
-// @description  自動讀取 Snored Art Online 練功排隊順位，透過本機 WebSocket 回報給 Windows 桌面版或 Docker 機器人並推播至 Discord
+// @version      1.2.0
+// @description  自動讀取 Snored Art Online 練功排隊順位與角色發呆警告，透過本機 WebSocket 回報給 Windows 桌面版或 Docker 機器人並推播至 Discord
 // @match        https://dev-sao.potato-proxy.com/*
 // @downloadURL  https://raw.githubusercontent.com/liangzhongyi-code/sao-queue-notifier/main/tampermonkey/sao-queue-reporter.user.js
 // @updateURL    https://raw.githubusercontent.com/liangzhongyi-code/sao-queue-notifier/main/tampermonkey/sao-queue-reporter.user.js
@@ -18,20 +18,68 @@
   const HEARTBEAT_MS = 15000;
   const MUTATION_THROTTLE_MS = 2000;
   const RECONNECT_MS = 5000;
+  const IDLE_DEBOUNCE_MS = 5000;
+
+  const IDLE_REGEX = /(?:離線太久|角色開始發呆|開始發呆|閒置過久|即將被踢)/;
+  const IDLE_COUNT_REGEX = /(?:離線太久，角色開始發呆|角色開始發呆|離線太久)/g;
 
   if (typeof window.__stopQueueReporter === "function") {
     window.__stopQueueReporter();
   }
 
+  const sessionId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   let ws = null;
   let stopped = false;
   let lastSendTs = 0;
   let lastPosSent = undefined;
+  let lastIdleEventSent = "";
   let heartbeatTimer = null;
   let reconnectTimer = null;
 
+  let idleEventSeq = 0;
+  let idleEventId = "";
+  let idleText = "";
+  let lastIdleTriggerTs = 0;
+  let lastIdleCount = 0;
+  let baselineInitialized = false;
+
+  const countIdleMatches = (text) => (text.match(IDLE_COUNT_REGEX) || []).length;
+
+  const extractIdleSnippet = (text) => {
+    const clean = (text || "").replace(/\s+/g, " ").trim();
+    const idx = clean.search(IDLE_REGEX);
+    if (idx < 0) return clean.slice(0, 120);
+    return clean.slice(Math.max(0, idx - 10), idx + 80).trim();
+  };
+
+  const recordIdleEvent = (snippet) => {
+    const now = Date.now();
+    if (now - lastIdleTriggerTs < IDLE_DEBOUNCE_MS) return false;
+    lastIdleTriggerTs = now;
+    idleEventSeq += 1;
+    idleEventId = `${sessionId}-${idleEventSeq}`;
+    idleText = extractIdleSnippet(snippet || "離線太久，角色開始發呆...");
+    return true;
+  };
+
   const readState = () => {
     const full = (document.body?.innerText || "").replace(/\s+/g, " ").trim();
+    const currentIdleCount = countIdleMatches(full);
+    if (!baselineInitialized) {
+      lastIdleCount = currentIdleCount;
+      baselineInitialized = true;
+    } else {
+      if (currentIdleCount > lastIdleCount) {
+        const lastIdx = full.lastIndexOf("發呆");
+        const fallbackSnippet =
+          lastIdx >= 0
+            ? full.slice(Math.max(0, lastIdx - 20), lastIdx + 40)
+            : "離線太久，角色開始發呆...";
+        recordIdleEvent(fallbackSnippet);
+      }
+      lastIdleCount = currentIdleCount;
+    }
+
     const m =
       full.match(/(?:練功排隊|排隊中?|目前順位|排隊順位)\s*第?\s*(\d+)\s*位/) ||
       (full.includes("排隊") ? full.match(/第\s*(\d+)\s*位/) : null);
@@ -43,6 +91,8 @@
       raw: snippet,
       title: document.title || "",
       href: location.href,
+      idle_event_id: idleEventId,
+      idle_text: idleText,
     };
   };
 
@@ -51,13 +101,22 @@
     const now = Date.now();
     const state = readState();
     const posChanged = state.pos !== lastPosSent;
+    const idleChanged = Boolean(state.idle_event_id) && state.idle_event_id !== lastIdleEventSent;
 
-    if (reason === "mutation" && !posChanged && now - lastSendTs < MUTATION_THROTTLE_MS) {
+    if (
+      reason === "mutation" &&
+      !posChanged &&
+      !idleChanged &&
+      now - lastSendTs < MUTATION_THROTTLE_MS
+    ) {
       return;
     }
 
     lastSendTs = now;
     lastPosSent = state.pos;
+    if (state.idle_event_id) {
+      lastIdleEventSent = state.idle_event_id;
+    }
     try {
       ws.send(JSON.stringify(state));
     } catch {
@@ -102,12 +161,43 @@
     };
   };
 
-  const mo = new MutationObserver(() => send("mutation"));
+  const handleMutations = (mutations) => {
+    let newIdleSnippet = "";
+    for (const mut of mutations) {
+      if (mut.type === "childList" && mut.addedNodes.length > 0) {
+        for (const node of mut.addedNodes) {
+          const t = (node.textContent || "").trim();
+          // 單則系統訊息通常較短，避免整個日誌容器重繪時誤抓歷史紀錄
+          if (t && t.length <= 240 && IDLE_REGEX.test(t)) {
+            newIdleSnippet = t;
+            break;
+          }
+        }
+      } else if (mut.type === "characterData") {
+        const t = (mut.target?.textContent || "").trim();
+        if (t && t.length <= 240 && IDLE_REGEX.test(t)) {
+          newIdleSnippet = t;
+        }
+      }
+      if (newIdleSnippet) break;
+    }
+
+    if (newIdleSnippet && recordIdleEvent(newIdleSnippet)) {
+      send("idle");
+      return;
+    }
+    send("mutation");
+  };
+
+  const mo = new MutationObserver(handleMutations);
   const startObserver = () => {
     if (!document.body) {
       setTimeout(startObserver, 500);
       return;
     }
+    const initText = (document.body.innerText || "").replace(/\s+/g, " ").trim();
+    lastIdleCount = countIdleMatches(initText);
+    baselineInitialized = true;
     mo.observe(document.body, {
       childList: true,
       subtree: true,
