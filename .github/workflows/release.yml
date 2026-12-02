@@ -29,8 +29,8 @@ jobs:
       - name: Run unit tests and tray smoke check
         shell: pwsh
         run: |
-          python -m unittest -v test_bot.py
-          python -c "import pystray._win32, gui; assert gui.HAS_TRAY; img = gui.create_tray_image(); assert img.size == (64, 64); print('TRAY_SMOKE_OK')"
+          python -m unittest discover -v
+          python -c "import pystray._win32, gui, updater; assert gui.HAS_TRAY; img = gui.create_tray_image(); assert img.size == (64, 64); print('TRAY_SMOKE_OK', updater.APP_VERSION)"
 
       - name: Build single-file EXE
         shell: pwsh

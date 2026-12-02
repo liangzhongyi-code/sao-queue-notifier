@@ -8,6 +8,7 @@ from tkinter.scrolledtext import ScrolledText
 import webbrowser
 
 from bot import BotConfig, QueueBotServer, format_duration, normalize_mention, send_test_notification
+from updater import APP_VERSION, check_latest_release, download_update_exe, launch_windows_self_update
 
 try:
     import pystray
@@ -20,7 +21,6 @@ except ImportError:
     ImageDraw = None
     HAS_TRAY = False
 
-APP_VERSION = "v1.1.1"
 USERSCRIPT_RAW_URL = (
     "https://raw.githubusercontent.com/liangzhongyi-code/sao-queue-notifier/main/tampermonkey/sao-queue-reporter.user.js"
 )
@@ -85,6 +85,8 @@ class SaoQueueNotifierApp:
         self._tray_color_cache: str | None = None
         self._tray_hint_shown = False
         self._is_quitting = False
+        self._update_info: dict | None = None
+        self._update_busy = False
 
         self._setup_styles()
         self._build_ui()
@@ -94,6 +96,7 @@ class SaoQueueNotifierApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_window_close_request)
         self.root.after(150, self._poll_ui_queue)
         self.root.after(200, self._start_server)
+        self.root.after(2500, lambda: self._check_updates(manual=False))
 
     def _setup_styles(self):
         style = ttk.Style()
@@ -175,6 +178,11 @@ class SaoQueueNotifierApp:
                 header, "縮到右下角", self._hide_to_tray, bg="#334155", hover="#475569"
             ).pack(side="right", padx=(8, 0))
 
+        self.btn_update = self._make_button(
+            header, "檢查更新", self._on_manual_check_update, bg="#334155", hover="#475569"
+        )
+        self.btn_update.pack(side="right", padx=(8, 0))
+
         self.status_badge = tk.Label(
             header,
             text="● 啟動中...",
@@ -186,9 +194,30 @@ class SaoQueueNotifierApp:
         )
         self.status_badge.pack(side="right")
 
+        # Update Banner (hidden until a newer release is found)
+        self.update_banner = tk.Frame(
+            outer, bg="#064E3B", padx=14, pady=9, highlightthickness=1, highlightbackground="#10B981"
+        )
+        self.lbl_update_banner = tk.Label(
+            self.update_banner,
+            text="",
+            bg="#064E3B",
+            fg="#ECFDF5",
+            font=("Microsoft JhengHei UI", 9, "bold"),
+        )
+        self.lbl_update_banner.pack(side="left")
+        self._make_button(
+            self.update_banner, "開啟下載頁", self._on_open_release_page, bg="#065F46", hover="#047857"
+        ).pack(side="right", padx=(8, 0))
+        self.btn_apply_update = self._make_button(
+            self.update_banner, "一鍵更新並重啟", self._on_apply_update, bg="#10B981", hover="#059669", fg="#022C22"
+        )
+        self.btn_apply_update.pack(side="right")
+
         # Live Status Card
-        status_card = tk.Frame(outer, bg=BG_CARD, padx=16, pady=14, highlightthickness=1, highlightbackground=BORDER)
-        status_card.pack(fill="x", pady=(0, 12))
+        self.status_card = tk.Frame(outer, bg=BG_CARD, padx=16, pady=14, highlightthickness=1, highlightbackground=BORDER)
+        self.status_card.pack(fill="x", pady=(0, 12))
+        status_card = self.status_card
 
         top_row = tk.Frame(status_card, bg=BG_CARD)
         top_row.pack(fill="x")
@@ -372,6 +401,7 @@ class SaoQueueNotifierApp:
                     lambda _item: "停止監控" if (self.server and self.server.running) else "啟動監控",
                     self._on_tray_toggle_server,
                 ),
+                pystray.MenuItem("檢查更新", self._on_tray_check_update),
                 pystray.MenuItem("結束程式", self._on_tray_quit),
             )
             self._tray_color_cache = AMBER
@@ -391,6 +421,9 @@ class SaoQueueNotifierApp:
 
     def _on_tray_toggle_server(self, _icon=None, _item=None):
         self.ui_queue.put(("tray_toggle_server", None))
+
+    def _on_tray_check_update(self, _icon=None, _item=None):
+        self.ui_queue.put(("tray_check_update", None))
 
     def _on_tray_quit(self, _icon=None, _item=None):
         self.ui_queue.put(("tray_quit", None))
@@ -514,9 +547,38 @@ class SaoQueueNotifierApp:
                     self._restore_from_tray()
                 elif kind == "tray_toggle_server":
                     self._on_toggle_server()
+                elif kind == "tray_check_update":
+                    self._restore_from_tray()
+                    self._check_updates(manual=True)
                 elif kind == "tray_quit":
                     self._quit_app()
                     return
+                elif kind == "update_check_done":
+                    self._handle_update_check_result(*payload)
+                elif kind == "update_progress":
+                    downloaded, total = payload
+                    if total > 0:
+                        pct = min(100, int(downloaded * 100 / total))
+                        msg = f"下載中 {pct}%"
+                    else:
+                        msg = f"下載中 {downloaded // 1024} KB"
+                    self.btn_apply_update.configure(text=msg)
+                    self.btn_update.configure(text=msg)
+                elif kind == "update_ready":
+                    new_exe_path = payload
+                    self._append_log("[更新] 下載並驗證完成，即將套用新版並自動重啟...")
+                    try:
+                        launch_windows_self_update(new_exe_path, sys.executable)
+                        self._quit_app()
+                        return
+                    except Exception as e:
+                        self._reset_update_buttons()
+                        messagebox.showerror("更新套用失敗", f"無法自動重啟套用更新：{e}\n可改點「開啟下載頁」手動覆蓋。")
+                elif kind == "update_failed":
+                    err_msg = payload
+                    self._reset_update_buttons()
+                    self._append_log(f"[更新失敗] {err_msg}")
+                    messagebox.showerror("更新失敗", f"{err_msg}\n\n你也可以點「開啟下載頁」手動下載最新版。")
         except queue.Empty:
             pass
         if not self._is_quitting:
@@ -673,6 +735,127 @@ class SaoQueueNotifierApp:
     def _on_open_userscript(self):
         webbrowser.open(USERSCRIPT_RAW_URL)
         self._append_log("已開啟油猴腳本安裝頁（若未自動跳出安裝，請先確認瀏覽器已安裝 Tampermonkey）")
+
+    def _on_manual_check_update(self):
+        if self._update_info and self._update_info.get("has_update") and not self._update_busy:
+            self._prompt_apply_update(self._update_info)
+            return
+        self._check_updates(manual=True)
+
+    def _check_updates(self, manual: bool = False):
+        if self._update_busy:
+            return
+        self._update_busy = True
+        if manual:
+            self.btn_update.configure(state="disabled", text="檢查中...")
+
+        def worker():
+            try:
+                info = check_latest_release(APP_VERSION)
+                self.ui_queue.put(("update_check_done", (True, info, manual)))
+            except Exception as e:
+                self.ui_queue.put(("update_check_done", (False, str(e), manual)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _reset_update_buttons(self):
+        self._update_busy = False
+        if self._update_info and self._update_info.get("has_update"):
+            ver = self._update_info["latest_version"]
+            self.btn_update.configure(state="normal", text=f"更新至 {ver}", bg="#059669", activebackground="#047857")
+            self.btn_apply_update.configure(state="normal", text="一鍵更新並重啟")
+        else:
+            self.btn_update.configure(state="normal", text="檢查更新", bg="#334155", activebackground="#475569")
+            self.btn_apply_update.configure(state="normal", text="一鍵更新並重啟")
+
+    def _handle_update_check_result(self, ok: bool, data, manual: bool):
+        self._update_busy = False
+        if not ok:
+            self.btn_update.configure(state="normal", text="檢查更新")
+            if manual:
+                self._append_log(f"[檢查更新失敗] {data}")
+                messagebox.showerror("檢查更新失敗", str(data))
+            return
+
+        info = data
+        self._update_info = info
+        if info.get("has_update"):
+            latest = info["latest_version"]
+            self.lbl_update_banner.configure(text=f"發現新版本 {latest}（目前 {APP_VERSION}）")
+            if not self.update_banner.winfo_ismapped():
+                self.update_banner.pack(fill="x", pady=(0, 10), before=self.status_card)
+            self._reset_update_buttons()
+            self._append_log(f"[更新] 發現新版本 {latest}（目前 {APP_VERSION}），可點「一鍵更新並重啟」")
+            if manual:
+                self._prompt_apply_update(info)
+            elif self.tray_icon and self.root.state() == "withdrawn":
+                try:
+                    self.tray_icon.notify(f"發現新版本 {latest}，點擊開啟視窗即可一鍵更新！", "SAO 練功排隊通知器")
+                except Exception:
+                    pass
+        else:
+            self._reset_update_buttons()
+            if manual:
+                self._append_log(f"[更新] 目前已是最新版本（{APP_VERSION}）")
+                messagebox.showinfo("已是最新版本", f"目前版本 {APP_VERSION} 已是最新版本！")
+
+    def _prompt_apply_update(self, info: dict):
+        latest = info["latest_version"]
+        size_mb = info.get("asset_size", 0) / (1024 * 1024)
+        size_str = f"（約 {size_mb:.1f} MB）" if size_mb > 0 else ""
+        if not getattr(sys, "frozen", False):
+            if messagebox.askyesno(
+                "發現新版本",
+                f"發現新版本 {latest}{size_str}（目前 {APP_VERSION}）。\n\n"
+                "目前是從原始碼執行，無法覆蓋 .exe；是否開啟 GitHub Releases 下載頁？",
+            ):
+                webbrowser.open(info["release_url"])
+            return
+
+        if messagebox.askyesno(
+            "發現新版本",
+            f"發現新版本 {latest}{size_str}（目前 {APP_VERSION}）。\n\n"
+            "是否立即下載新版並自動重啟？（你的設定檔 config.json 會完整保留）",
+        ):
+            self._on_apply_update()
+
+    def _on_open_release_page(self):
+        url = (self._update_info or {}).get("release_url") or f"{REPO_URL}/releases"
+        webbrowser.open(url)
+
+    def _on_apply_update(self):
+        if self._update_busy or not self._update_info:
+            return
+        info = self._update_info
+        if not getattr(sys, "frozen", False):
+            messagebox.showinfo("提示", "一鍵覆蓋更新僅適用於打包版 SAOQueueNotifier.exe，將為你開啟下載頁。")
+            self._on_open_release_page()
+            return
+        if not info.get("download_url"):
+            messagebox.showerror("找不到下載檔", "這個版本尚未附上 .exe 檔案，將為你開啟下載頁。")
+            self._on_open_release_page()
+            return
+
+        self._update_busy = True
+        self.btn_update.configure(state="disabled", text="下載中...")
+        self.btn_apply_update.configure(state="disabled", text="下載中...")
+        self._append_log(f"[更新] 開始下載 {info['latest_version']}...")
+
+        dest_path = os.path.join(self.app_dir, "SAOQueueNotifier.exe.new")
+
+        def worker():
+            try:
+                download_update_exe(
+                    download_url=info["download_url"],
+                    dest_path=dest_path,
+                    expected_size=info.get("asset_size", 0),
+                    on_progress=lambda d, t: self.ui_queue.put(("update_progress", (d, t))),
+                )
+                self.ui_queue.put(("update_ready", dest_path))
+            except Exception as e:
+                self.ui_queue.put(("update_failed", str(e)))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _on_copy_userscript(self):
         script_path = get_resource_path(os.path.join("tampermonkey", "sao-queue-reporter.user.js"))
