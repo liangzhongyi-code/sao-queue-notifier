@@ -4,7 +4,7 @@ import queue
 import sys
 import threading
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import ttk
 from tkinter.scrolledtext import ScrolledText
 import webbrowser
 
@@ -316,6 +316,147 @@ def create_tray_image(dot_color: str = TEAL):
     draw.line((16, 48, 22, 42), fill="#38BDF8", width=4)
     draw.ellipse((43, 9, 55, 21), fill=dot_color, outline="#0B1120", width=1)
     return img
+
+
+DIALOG_STYLES = {
+    "success": (GREEN, "#052E24", "✓", "#059669", "#047857"),
+    "info": (TEAL, "#0B2938", "i", "#0D9488", "#0F766E"),
+    "warn": (AMBER, "#332207", "!", "#D97706", "#B45309"),
+    "error": (RED, "#361116", "×", "#DC2626", "#B91C1C"),
+}
+
+
+class SaoDialog(tk.Toplevel):
+    """
+    SAO 深色圓角風格彈窗，取代原生白底 messagebox。
+    """
+
+    def __init__(
+        self,
+        parent: tk.Misc | None,
+        title: str,
+        message: str,
+        kind: str = "info",
+        confirm_text: str = "確定",
+        cancel_text: str | None = None,
+        logo_photo=None,
+    ):
+        super().__init__(parent)
+        self.result = False
+        accent, badge_bg, glyph, btn_bg, btn_hover = DIALOG_STYLES.get(kind, DIALOG_STYLES["info"])
+
+        self.title(title)
+        self.configure(bg=BG_MAIN)
+        self.resizable(False, False)
+
+        ico_path = get_resource_path(os.path.join("assets", "app.ico"))
+        if os.path.exists(ico_path):
+            try:
+                self.iconbitmap(ico_path)
+            except Exception:
+                pass
+        if logo_photo is not None:
+            try:
+                self.iconphoto(False, logo_photo)
+            except Exception:
+                pass
+
+        outer = tk.Frame(self, bg=BG_MAIN, padx=16, pady=16)
+        outer.pack(fill="both", expand=True)
+
+        card = RoundedCard(outer, bg=BG_CARD, parent_bg=BG_MAIN, border=BORDER, radius=14, padx=20, pady=18, accent_top=accent)
+        card.pack(fill="both", expand=True)
+        body = card.body
+
+        content_row = tk.Frame(body, bg=BG_CARD)
+        content_row.pack(fill="x", pady=(0, 16))
+
+        # 圓形狀態徽章
+        badge = tk.Canvas(content_row, width=44, height=44, bg=BG_CARD, bd=0, highlightthickness=0)
+        badge.pack(side="left", anchor="n", padx=(0, 14))
+        badge.create_oval(2, 2, 42, 42, fill=badge_bg, outline=accent, width=2)
+        badge.create_text(22, 22, text=glyph, fill=accent, font=("Microsoft JhengHei UI", 18, "bold"))
+
+        text_col = tk.Frame(content_row, bg=BG_CARD)
+        text_col.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            text_col,
+            text=title,
+            bg=BG_CARD,
+            fg=FG_TEXT,
+            font=("Microsoft JhengHei UI", 12, "bold"),
+            anchor="w",
+            justify="left",
+        ).pack(anchor="w")
+        tk.Label(
+            text_col,
+            text=message,
+            bg=BG_CARD,
+            fg="#CBD5E1",
+            font=("Microsoft JhengHei UI", 9),
+            anchor="w",
+            justify="left",
+            wraplength=340,
+        ).pack(anchor="w", pady=(6, 0))
+
+        btn_row = tk.Frame(body, bg=BG_CARD)
+        btn_row.pack(fill="x")
+
+        RoundedButton(
+            btn_row,
+            confirm_text,
+            self._on_confirm,
+            bg=btn_bg,
+            hover=btn_hover,
+            parent_bg=BG_CARD,
+            height=32,
+            padx=18,
+        ).pack(side="right")
+
+        if cancel_text:
+            RoundedButton(
+                btn_row,
+                cancel_text,
+                self._on_cancel,
+                bg="#1E293B",
+                hover="#334155",
+                parent_bg=BG_CARD,
+                height=32,
+                padx=16,
+            ).pack(side="right", padx=(0, 8))
+
+        self.bind("<Return>", lambda _e: self._on_confirm())
+        self.bind("<Escape>", lambda _e: self._on_cancel())
+        self.protocol("WM_DELETE_WINDOW", self._on_cancel)
+
+        self.update_idletasks()
+        apply_dark_titlebar(self)
+        self._center_window(parent)
+
+        if parent is not None and parent.winfo_viewable():
+            self.transient(parent)
+        self.grab_set()
+        self.focus_force()
+        self.wait_window()
+
+    def _center_window(self, parent):
+        w = max(420, self.winfo_reqwidth())
+        h = self.winfo_reqheight()
+        if parent is not None and parent.winfo_viewable():
+            px = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
+            py = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
+        else:
+            px = (self.winfo_screenwidth() - w) // 2
+            py = (self.winfo_screenheight() - h) // 2
+        self.geometry(f"{w}x{h}+{max(20, px)}+{max(20, py)}")
+
+    def _on_confirm(self):
+        self.result = True
+        self.destroy()
+
+    def _on_cancel(self):
+        self.result = False
+        self.destroy()
 
 
 class SaoQueueNotifierApp:
@@ -744,12 +885,42 @@ class SaoQueueNotifierApp:
         prefix = "" if level == "empty" else ("✓ " if level == "ok" else "⚠ ")
         self.lbl_mention_hint.configure(text=prefix + text, fg=color)
 
+    def _show_dialog(self, title: str, message: str, kind: str = "info", confirm_text: str = "確定") -> bool:
+        dlg = SaoDialog(
+            self.root,
+            title=title,
+            message=message,
+            kind=kind,
+            confirm_text=confirm_text,
+            logo_photo=self._logo_photo,
+        )
+        return dlg.result
+
+    def _ask_dialog(
+        self,
+        title: str,
+        message: str,
+        kind: str = "info",
+        confirm_text: str = "確定",
+        cancel_text: str = "取消",
+    ) -> bool:
+        dlg = SaoDialog(
+            self.root,
+            title=title,
+            message=message,
+            kind=kind,
+            confirm_text=confirm_text,
+            cancel_text=cancel_text,
+            logo_photo=self._logo_photo,
+        )
+        return dlg.result
+
     def _on_toggle_autostart(self):
         desired = bool(self.var_autostart.get())
         ok, msg = set_autostart(desired)
         if not ok:
             self.var_autostart.set(is_autostart_enabled())
-            messagebox.showerror("設定失敗", msg)
+            self._show_dialog("設定失敗", msg, kind="error")
             return
         self._append_log(f"[系統] {msg}")
 
@@ -851,7 +1022,7 @@ class SaoQueueNotifierApp:
             threshold = int(self.var_threshold.get().strip() or "10")
             stale = int(self.var_stale.get().strip() or "180")
         except ValueError:
-            messagebox.showerror("輸入格式錯誤", "埠號、秒數與門檻必須為整數。")
+            self._show_dialog("輸入格式錯誤", "埠號、秒數與門檻必須為整數。", kind="error")
             return None
 
         mention_norm = normalize_mention(self.var_mention.get())
@@ -935,9 +1106,14 @@ class SaoQueueNotifierApp:
                     ok, msg = payload
                     self.btn_test.configure(state="normal", text="測試 Discord 通知")
                     if ok:
-                        messagebox.showinfo("測試成功", "已送出測試通知，請檢查你的 Discord 頻道！")
+                        self._show_dialog(
+                            "測試成功",
+                            "已送出測試卡片至你的 Discord 頻道！\n如果頻道有亮出通知，代表 Webhook 設定完成。",
+                            kind="success",
+                            confirm_text="太好了",
+                        )
                     else:
-                        messagebox.showerror("測試失敗", msg)
+                        self._show_dialog("測試失敗", msg, kind="error")
                 elif kind == "tray_show":
                     self._restore_from_tray()
                 elif kind == "tray_toggle_server":
@@ -968,12 +1144,20 @@ class SaoQueueNotifierApp:
                         return
                     except Exception as e:
                         self._reset_update_buttons()
-                        messagebox.showerror("更新套用失敗", f"無法自動重啟套用更新：{e}\n可改點「開啟下載頁」手動覆蓋。")
+                        self._show_dialog(
+                            "更新套用失敗",
+                            f"無法自動重啟套用更新：{e}\n可改點「開啟下載頁」手動覆蓋。",
+                            kind="error",
+                        )
                 elif kind == "update_failed":
                     err_msg = payload
                     self._reset_update_buttons()
                     self._append_log(f"[更新失敗] {err_msg}")
-                    messagebox.showerror("更新失敗", f"{err_msg}\n\n你也可以點「開啟下載頁」手動下載最新版。")
+                    self._show_dialog(
+                        "更新失敗",
+                        f"{err_msg}\n\n你也可以點「開啟下載頁」手動下載最新版。",
+                        kind="error",
+                    )
                 elif kind == "urgent_alert":
                     alert_title, alert_msg = payload
                     if self.tray_icon:
@@ -1140,7 +1324,7 @@ class SaoQueueNotifierApp:
         if not cfg:
             return
         if not cfg.discord_webhook_url:
-            messagebox.showwarning("尚未填寫 Webhook", "請先貼上 Discord Webhook 網址再測試。")
+            self._show_dialog("尚未填寫 Webhook", "請先貼上 Discord Webhook 網址再測試。", kind="warn")
             return
         self.config = cfg
         self.config.save_file(self.config_path)
@@ -1197,7 +1381,7 @@ class SaoQueueNotifierApp:
             self.btn_update.configure(state="normal", text="檢查更新")
             if manual:
                 self._append_log(f"[檢查更新失敗] {data}")
-                messagebox.showerror("檢查更新失敗", str(data))
+                self._show_dialog("檢查更新失敗", str(data), kind="error")
             return
 
         info = data
@@ -1220,25 +1404,31 @@ class SaoQueueNotifierApp:
             self._reset_update_buttons()
             if manual:
                 self._append_log(f"[更新] 目前已是最新版本（{APP_VERSION}）")
-                messagebox.showinfo("已是最新版本", f"目前版本 {APP_VERSION} 已是最新版本！")
+                self._show_dialog("已是最新版本", f"目前版本 {APP_VERSION} 已是最新版本！", kind="success")
 
     def _prompt_apply_update(self, info: dict):
         latest = info["latest_version"]
         size_mb = info.get("asset_size", 0) / (1024 * 1024)
         size_str = f"（約 {size_mb:.1f} MB）" if size_mb > 0 else ""
         if not getattr(sys, "frozen", False):
-            if messagebox.askyesno(
+            if self._ask_dialog(
                 "發現新版本",
                 f"發現新版本 {latest}{size_str}（目前 {APP_VERSION}）。\n\n"
                 "目前是從原始碼執行，無法覆蓋 .exe；是否開啟 GitHub Releases 下載頁？",
+                kind="info",
+                confirm_text="開啟下載頁",
+                cancel_text="稍後再說",
             ):
                 webbrowser.open(info["release_url"])
             return
 
-        if messagebox.askyesno(
+        if self._ask_dialog(
             "發現新版本",
             f"發現新版本 {latest}{size_str}（目前 {APP_VERSION}）。\n\n"
             "是否立即下載新版並自動重啟？（你的設定檔 config.json 會完整保留）",
+            kind="info",
+            confirm_text="立即更新並重啟",
+            cancel_text="稍後再說",
         ):
             self._on_apply_update()
 
@@ -1251,11 +1441,11 @@ class SaoQueueNotifierApp:
             return
         info = self._update_info
         if not getattr(sys, "frozen", False):
-            messagebox.showinfo("提示", "一鍵覆蓋更新僅適用於打包版 SAOQueueNotifier.exe，將為你開啟下載頁。")
+            self._show_dialog("提示", "一鍵覆蓋更新僅適用於打包版 SAOQueueNotifier.exe，將為你開啟下載頁。", kind="info")
             self._on_open_release_page()
             return
         if not info.get("download_url"):
-            messagebox.showerror("找不到下載檔", "這個版本尚未附上 .exe 檔案，將為你開啟下載頁。")
+            self._show_dialog("找不到下載檔", "這個版本尚未附上 .exe 檔案，將為你開啟下載頁。", kind="error")
             self._on_open_release_page()
             return
 
@@ -1289,9 +1479,17 @@ class SaoQueueNotifierApp:
             self.root.clipboard_append(content)
             self.root.update()
             self._append_log("已複製 Tampermonkey 腳本內容到剪貼簿")
-            messagebox.showinfo("已複製", "已將油猴腳本複製到剪貼簿！\n請在 Tampermonkey 點「新增腳本」貼上並存檔。")
+            self._show_dialog(
+                "已複製油猴腳本",
+                "已將油猴腳本複製到剪貼簿！\n請在 Tampermonkey 點「新增腳本」貼上並存檔。",
+                kind="success",
+            )
         except Exception as e:
-            messagebox.showerror("讀取失敗", f"無法讀取油猴腳本：{e}\n可改用「一鍵安裝油猴腳本」從 GitHub 取得。")
+            self._show_dialog(
+                "讀取失敗",
+                f"無法讀取油猴腳本：{e}\n可改用「一鍵安裝油猴腳本」從 GitHub 取得。",
+                kind="error",
+            )
 
     def _on_window_close_request(self):
         if self.tray_icon and self.var_minimize_to_tray.get():
@@ -1330,9 +1528,12 @@ def main():
         if not notify_existing_instance_focus(cfg.port):
             tmp = tk.Tk()
             tmp.withdraw()
-            messagebox.showinfo(
-                "程式已在執行中",
-                "SAO 練功排隊通知器已在背景執行中！\n請點擊 Windows 右下角系統匣圖示開啟主視窗。",
+            SaoDialog(
+                tmp,
+                title="程式已在執行中",
+                message="SAO 練功排隊通知器已在背景執行中！\n請點擊 Windows 右下角系統匣圖示開啟主視窗。",
+                kind="info",
+                confirm_text="知道了",
             )
             tmp.destroy()
         return
