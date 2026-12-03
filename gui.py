@@ -1,4 +1,6 @@
 import argparse
+import base64
+import io
 import os
 import queue
 import sys
@@ -343,10 +345,60 @@ DIALOG_STYLES = {
     "error": (RED, "#361116", "×", "#DC2626", "#B91C1C"),
 }
 
+DIALOG_CHROMA_KEY = "#010203"
+
+
+def create_dialog_badge_image(kind: str, size: int = 44):
+    """
+    以 4 倍超取樣繪製平滑圓形狀態徽章（含圓角向量圖示），再縮小成反鋸齒圖片。
+    """
+    if not HAS_TRAY or Image is None or ImageDraw is None:
+        return None
+    accent, badge_bg, _glyph, _btn, _hover = DIALOG_STYLES.get(kind, DIALOG_STYLES["info"])
+    big = 176
+    img = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.ellipse((8, 8, 168, 168), fill=badge_bg, outline=accent, width=8)
+
+    def line(points, width=14):
+        d.line(points, fill=accent, width=width, joint="curve")
+        r = width / 2
+        for x, y in points:
+            d.ellipse((x - r, y - r, x + r, y + r), fill=accent)
+
+    def dot(x, y, r=9):
+        d.ellipse((x - r, y - r, x + r, y + r), fill=accent)
+
+    if kind == "success":
+        line([(52, 92), (78, 118), (126, 62)])
+    elif kind == "warn":
+        line([(88, 48), (88, 100)])
+        dot(88, 124)
+    elif kind == "error":
+        line([(58, 58), (118, 118)])
+        line([(118, 58), (58, 118)])
+    else:
+        dot(88, 52)
+        line([(88, 76), (88, 126)])
+    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+    return img.resize((size, size), resample)
+
+
+def create_dialog_badge_photo(kind: str, size: int = 44):
+    img = create_dialog_badge_image(kind, size)
+    if img is None:
+        return None
+    try:
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return tk.PhotoImage(data=base64.b64encode(buf.getvalue()))
+    except Exception:
+        return None
+
 
 class SaoDialog(tk.Toplevel):
     """
-    SAO 深色圓角風格彈窗，取代原生白底 messagebox。
+    SAO 深色圓角風格彈窗（無系統標題列，只顯示中間卡片），取代原生白底 messagebox。
     """
 
     def __init__(
@@ -360,44 +412,60 @@ class SaoDialog(tk.Toplevel):
         logo_photo=None,
     ):
         super().__init__(parent)
+        # 先隱藏，等排版與置中完成再顯示，避免左上角閃一下
+        self.withdraw()
         self.result = False
         accent, badge_bg, glyph, btn_bg, btn_hover = DIALOG_STYLES.get(kind, DIALOG_STYLES["info"])
 
         self.title(title)
-        self.configure(bg=BG_MAIN)
         self.resizable(False, False)
+        self.overrideredirect(True)
+        self.configure(bg=DIALOG_CHROMA_KEY)
+        try:
+            self.wm_attributes("-transparentcolor", DIALOG_CHROMA_KEY)
+        except Exception:
+            self.configure(bg=BG_MAIN)
 
-        ico_path = get_resource_path(os.path.join("assets", "app.ico"))
-        if os.path.exists(ico_path):
-            try:
-                self.iconbitmap(ico_path)
-            except Exception:
-                pass
-        if logo_photo is not None:
-            try:
-                self.iconphoto(False, logo_photo)
-            except Exception:
-                pass
-
-        outer = tk.Frame(self, bg=BG_MAIN, padx=16, pady=16)
-        outer.pack(fill="both", expand=True)
-
-        card = RoundedCard(outer, bg=BG_CARD, parent_bg=BG_MAIN, border=BORDER, radius=14, padx=20, pady=18, accent_top=accent)
+        card = RoundedCard(
+            self,
+            bg=BG_CARD,
+            parent_bg=DIALOG_CHROMA_KEY,
+            border="#2B4269",
+            radius=14,
+            padx=22,
+            pady=20,
+            accent_top=accent,
+        )
         card.pack(fill="both", expand=True)
         body = card.body
 
         content_row = tk.Frame(body, bg=BG_CARD)
         content_row.pack(fill="x", pady=(0, 16))
 
-        # 圓形狀態徽章
-        badge = tk.Canvas(content_row, width=44, height=44, bg=BG_CARD, bd=0, highlightthickness=0)
-        badge.pack(side="left", anchor="n", padx=(0, 14))
-        badge.create_oval(2, 2, 42, 42, fill=badge_bg, outline=accent, width=2)
-        badge.create_text(22, 22, text=glyph, fill=accent, font=("Microsoft JhengHei UI", 18, "bold"))
+        self._badge_photo = create_dialog_badge_photo(kind, size=44)
+        if self._badge_photo is not None:
+            badge = tk.Label(content_row, image=self._badge_photo, bg=BG_CARD, bd=0)
+            badge.pack(side="left", anchor="n", padx=(0, 14))
+        else:
+            badge = tk.Canvas(content_row, width=44, height=44, bg=BG_CARD, bd=0, highlightthickness=0)
+            badge.pack(side="left", anchor="n", padx=(0, 14))
+            badge.create_oval(3, 3, 41, 41, fill=badge_bg, outline=accent, width=2)
+            line_kw = dict(fill=accent, width=3.2, capstyle=tk.ROUND, joinstyle=tk.ROUND)
+            if kind == "success":
+                badge.create_line(13, 23, 20, 30, 31, 16, **line_kw)
+            elif kind == "error":
+                badge.create_line(15, 15, 29, 29, **line_kw)
+                badge.create_line(29, 15, 15, 29, **line_kw)
+            elif kind == "warn":
+                badge.create_line(22, 12, 22, 25, **line_kw)
+                badge.create_oval(20, 29, 24, 33, fill=accent, outline=accent)
+            else:
+                badge.create_oval(20, 12, 24, 16, fill=accent, outline=accent)
+                badge.create_line(22, 20, 22, 32, **line_kw)
 
         text_col = tk.Frame(content_row, bg=BG_CARD)
         text_col.pack(side="left", fill="x", expand=True)
-        tk.Label(
+        lbl_title = tk.Label(
             text_col,
             text=title,
             bg=BG_CARD,
@@ -405,8 +473,9 @@ class SaoDialog(tk.Toplevel):
             font=("Microsoft JhengHei UI", 12, "bold"),
             anchor="w",
             justify="left",
-        ).pack(anchor="w")
-        tk.Label(
+        )
+        lbl_title.pack(anchor="w")
+        lbl_msg = tk.Label(
             text_col,
             text=message,
             bg=BG_CARD,
@@ -415,7 +484,8 @@ class SaoDialog(tk.Toplevel):
             anchor="w",
             justify="left",
             wraplength=340,
-        ).pack(anchor="w", pady=(6, 0))
+        )
+        lbl_msg.pack(anchor="w", pady=(6, 0))
 
         btn_row = tk.Frame(body, bg=BG_CARD)
         btn_row.pack(fill="x")
@@ -443,19 +513,34 @@ class SaoDialog(tk.Toplevel):
                 padx=16,
             ).pack(side="right", padx=(0, 8))
 
+        # 無標題列，改以拖曳卡片文字區移動視窗
+        self._drag = (0, 0)
+        for w in (card, body, content_row, text_col, lbl_title, lbl_msg, badge):
+            w.bind("<ButtonPress-1>", self._drag_start, add="+")
+            w.bind("<B1-Motion>", self._drag_move, add="+")
+
         self.bind("<Return>", lambda _e: self._on_confirm())
         self.bind("<Escape>", lambda _e: self._on_cancel())
         self.protocol("WM_DELETE_WINDOW", self._on_cancel)
 
         self.update_idletasks()
-        apply_dark_titlebar(self)
         self._center_window(parent)
 
         if parent is not None and parent.winfo_viewable():
             self.transient(parent)
+        else:
+            self.attributes("-topmost", True)
+        self.deiconify()
+        self.lift()
         self.grab_set()
         self.focus_force()
         self.wait_window()
+
+    def _drag_start(self, event):
+        self._drag = (event.x_root - self.winfo_x(), event.y_root - self.winfo_y())
+
+    def _drag_move(self, event):
+        self.geometry(f"+{event.x_root - self._drag[0]}+{event.y_root - self._drag[1]}")
 
     def _center_window(self, parent):
         w = max(420, self.winfo_reqwidth())
