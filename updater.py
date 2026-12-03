@@ -1,4 +1,4 @@
-import json
+﻿import json
 import os
 import re
 import subprocess
@@ -7,7 +7,7 @@ import tempfile
 import urllib.error
 import urllib.request
 
-APP_VERSION = "v1.5.0"
+APP_VERSION = "v1.6.0"
 GITHUB_REPO = "liangzhongyi-code/sao-queue-notifier"
 GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 EXPECTED_ASSET_NAME = "SAOQueueNotifier.exe"
@@ -148,7 +148,7 @@ def download_update_exe(
 
 def clean_restart_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     """
-    移除 PyInstaller 單檔執行環境注入的暫存路徑變數，
+    移除 PyInstaller 單檔執行環境注入的暫存路徑變數與 PATH 中的 _MEI 目錄，
     避免重啟新版本 .exe 時載入到舊行程的暫存目錄而失敗。
     """
     src = os.environ if base_env is None else base_env
@@ -158,6 +158,10 @@ def clean_restart_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
             continue
         if any(k.startswith(prefix) for prefix in PYINSTALLER_ENV_PREFIXES):
             continue
+        if k.upper() == "PATH" and isinstance(v, str):
+            parts = [p for p in v.split(os.pathsep) if "_MEI" not in p]
+            cleaned[k] = os.pathsep.join(parts)
+            continue
         cleaned[k] = v
     return cleaned
 
@@ -166,37 +170,111 @@ def _ps_single_quote(text: str) -> str:
     return text.replace("'", "''")
 
 
-def build_windows_updater_script(pid: int, current_exe: str, new_exe: str, launch_after: bool = True) -> str:
+def build_windows_updater_script(
+    pid: int,
+    current_exe: str,
+    new_exe: str,
+    launch_after: bool = True,
+    parent_pid: int = 0,
+    log_path: str | None = None,
+) -> str:
     """
-    產生無黑窗、免依賴 find/tasklist 的 PowerShell 自動替換腳本。
+    產生無黑窗、免依賴 find/tasklist 的 PowerShell 自動替換與重啟腳本：
+    - 等待子行程與 PyInstaller bootloader 父行程結束
+    - 替換後稍候釋放檔案鎖，再以重試與 explorer.exe 備援啟動新版
+    - 寫入診斷紀錄至 log_path
     """
     cur_q = _ps_single_quote(current_exe)
     new_q = _ps_single_quote(new_exe)
+    exe_stem_q = _ps_single_quote(os.path.splitext(os.path.basename(current_exe))[0])
+    log_q = _ps_single_quote(log_path) if log_path else ""
+
     launch_block = (
         "if (Test-Path -LiteralPath $target) {\r\n"
-        "    Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target)\r\n"
+        "    Start-Sleep -Milliseconds 800\r\n"
+        "    $workDir = Split-Path -Parent $target\r\n"
+        "    $started = $false\r\n"
+        "    for ($j = 0; $j -lt 6; $j++) {\r\n"
+        "        try {\r\n"
+        "            $p = Start-Process -FilePath $target -WorkingDirectory $workDir -WindowStyle Normal -PassThru -ErrorAction Stop\r\n"
+        "            Write-Log \"Start-Process try #$j pid=$($p.Id)\"\r\n"
+        "            Start-Sleep -Milliseconds 1200\r\n"
+        "            $alive = $false\r\n"
+        "            try { $alive = ($p -ne $null) -and (-not $p.HasExited) } catch {}\r\n"
+        "            if (-not $alive) {\r\n"
+        "                $others = @(Get-Process -Name $exeStem -ErrorAction SilentlyContinue)\r\n"
+        "                if ($others.Count -gt 0) { $alive = $true }\r\n"
+        "            }\r\n"
+        "            if ($alive) {\r\n"
+        "                $started = $true\r\n"
+        "                Write-Log 'Launch verified alive'\r\n"
+        "                break\r\n"
+        "            }\r\n"
+        "            Write-Log \"Launched process exited early (try #$j)\"\r\n"
+        "        } catch {\r\n"
+        "            Write-Log \"Start-Process error (try #$j): $($_.Exception.Message)\"\r\n"
+        "        }\r\n"
+        "        Start-Sleep -Milliseconds 1000\r\n"
+        "    }\r\n"
+        "    if (-not $started) {\r\n"
+        "        try {\r\n"
+        "            Write-Log 'Fallback to explorer.exe launch'\r\n"
+        "            Start-Process -FilePath 'explorer.exe' -ArgumentList ('\"' + $target + '\"') -ErrorAction Stop\r\n"
+        "        } catch {\r\n"
+        "            Write-Log \"explorer.exe fallback error: $($_.Exception.Message)\"\r\n"
+        "        }\r\n"
+        "    }\r\n"
+        "} else {\r\n"
+        "    Write-Log 'Target exe missing after move'\r\n"
         "}\r\n"
         if launch_after
         else ""
     )
+
     return (
         "$ErrorActionPreference = 'SilentlyContinue'\r\n"
         f"$pidToWait = {int(pid)}\r\n"
+        f"$parentPid = {int(parent_pid)}\r\n"
         f"$target = '{cur_q}'\r\n"
         f"$source = '{new_q}'\r\n"
-        "try {\r\n"
-        "    $proc = Get-Process -Id $pidToWait -ErrorAction Stop\r\n"
-        "    $proc.WaitForExit(15000) | Out-Null\r\n"
-        "} catch {}\r\n"
-        "for ($i = 0; $i -lt 30; $i++) {\r\n"
-        "    Start-Sleep -Milliseconds 400\r\n"
-        "    if (-not (Test-Path -LiteralPath $source)) { break }\r\n"
+        f"$exeStem = '{exe_stem_q}'\r\n"
+        f"$logPath = '{log_q}'\r\n"
+        "function Write-Log([string]$msg) {\r\n"
+        "    if (-not $logPath) { return }\r\n"
         "    try {\r\n"
-        "        Move-Item -LiteralPath $source -Destination $target -Force -ErrorAction Stop\r\n"
-        "        break\r\n"
+        "        $dir = Split-Path -Parent $logPath\r\n"
+        "        if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }\r\n"
+        "        $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')\r\n"
+        "        Add-Content -LiteralPath $logPath -Value \"[$ts] $msg\" -Encoding UTF8\r\n"
         "    } catch {}\r\n"
         "}\r\n"
+        "if ($logPath -and (Test-Path -LiteralPath $logPath)) { Remove-Item -LiteralPath $logPath -Force -ErrorAction SilentlyContinue }\r\n"
+        "Write-Log \"Updater started: pid=$pidToWait parent=$parentPid target=$target\"\r\n"
+        "foreach ($wp in @($pidToWait, $parentPid)) {\r\n"
+        "    if ($wp -le 0) { continue }\r\n"
+        "    try {\r\n"
+        "        $proc = Get-Process -Id $wp -ErrorAction Stop\r\n"
+        "        if ($wp -eq $parentPid -and $proc.ProcessName -ne $exeStem) { continue }\r\n"
+        "        Write-Log \"Waiting for pid=$wp ($($proc.ProcessName))\"\r\n"
+        "        $proc.WaitForExit(15000) | Out-Null\r\n"
+        "    } catch {}\r\n"
+        "}\r\n"
+        "$moved = $false\r\n"
+        "for ($i = 0; $i -lt 40; $i++) {\r\n"
+        "    Start-Sleep -Milliseconds 500\r\n"
+        "    if (-not (Test-Path -LiteralPath $source)) { $moved = $true; break }\r\n"
+        "    try {\r\n"
+        "        Move-Item -LiteralPath $source -Destination $target -Force -ErrorAction Stop\r\n"
+        "        $moved = $true\r\n"
+        "        Write-Log \"Move-Item succeeded on attempt #${i}\"\r\n"
+        "        break\r\n"
+        "    } catch {\r\n"
+        "        if ($i -eq 0 -or $i -eq 10 -or $i -eq 39) { Write-Log \"Move-Item wait #${i}: $($_.Exception.Message)\" }\r\n"
+        "    }\r\n"
+        "}\r\n"
+        "if (-not $moved) { Write-Log 'Move-Item failed after retries' }\r\n"
         f"{launch_block}"
+        "Write-Log 'Updater finished'\r\n"
         "Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n"
     )
 
@@ -207,7 +285,15 @@ def launch_windows_self_update(new_exe_path: str, current_exe_path: str | None =
 
     target_exe = os.path.abspath(current_exe_path or sys.executable)
     source_exe = os.path.abspath(new_exe_path)
-    script_content = build_windows_updater_script(os.getpid(), target_exe, source_exe, launch_after=True)
+    log_path = os.path.join(os.path.dirname(target_exe), "data", "last_update.log")
+    script_content = build_windows_updater_script(
+        os.getpid(),
+        target_exe,
+        source_exe,
+        launch_after=True,
+        parent_pid=os.getppid(),
+        log_path=log_path,
+    )
 
     fd, ps1_path = tempfile.mkstemp(prefix="sao_queue_updater_", suffix=".ps1")
     try:
@@ -221,8 +307,8 @@ def launch_windows_self_update(new_exe_path: str, current_exe_path: str | None =
             pass
         raise
 
-    # 僅使用 CREATE_NO_WINDOW（不可與 DETACHED_PROCESS 併用，否則子程序會彈出黑窗）
-    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    # CREATE_NO_WINDOW + CREATE_NEW_PROCESS_GROUP（不可用 DETACHED_PROCESS，否則會彈出黑窗）
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     subprocess.Popen(
         [
             "powershell.exe",

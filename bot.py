@@ -89,6 +89,7 @@ class BotConfig:
     idle_alert_cooldown_sec: int = 20
     secret_realm_alert_enabled: bool = True
     secret_realm_warn_minutes: int = 5
+    secret_realm_enter_alert_enabled: bool = True
 
     def sanitized(self) -> "BotConfig":
         mode = (self.report_mode or "milestone").strip().lower()
@@ -109,13 +110,15 @@ class BotConfig:
             idle_alert_enabled=bool(self.idle_alert_enabled),
             idle_alert_cooldown_sec=max(5, int(self.idle_alert_cooldown_sec)),
             secret_realm_alert_enabled=bool(self.secret_realm_alert_enabled),
-            secret_realm_warn_minutes=max(1, min(60, int(self.secret_realm_warn_minutes))),
+            secret_realm_warn_minutes=max(1, min(19, int(self.secret_realm_warn_minutes))),
+            secret_realm_enter_alert_enabled=bool(self.secret_realm_enter_alert_enabled),
         )
 
     @classmethod
     def from_env(cls) -> "BotConfig":
         idle_env = os.getenv("IDLE_ALERT_ENABLED", "true").strip().lower()
         sr_env = os.getenv("SECRET_REALM_ALERT_ENABLED", "true").strip().lower()
+        sr_enter_env = os.getenv("SECRET_REALM_ENTER_ALERT_ENABLED", "true").strip().lower()
         return cls(
             host=os.getenv("HOST", "0.0.0.0"),
             port=int(os.getenv("PORT", "18765")),
@@ -131,6 +134,7 @@ class BotConfig:
             idle_alert_cooldown_sec=int(os.getenv("IDLE_ALERT_COOLDOWN_SEC", "20")),
             secret_realm_alert_enabled=sr_env not in ("0", "false", "no", "off"),
             secret_realm_warn_minutes=int(os.getenv("SECRET_REALM_WARN_MINUTES", "5")),
+            secret_realm_enter_alert_enabled=sr_enter_env not in ("0", "false", "no", "off"),
         ).sanitized()
 
     @classmethod
@@ -405,6 +409,7 @@ class QueueTracker:
         self.last_idle_alert_iso: str | None = None
         self.secret_realm: dict | None = None
         self.secret_realm_warned_expiry_ts: float | None = None
+        self.secret_realm_entered_expiry_ts: float | None = None
         self.secret_realm_last_alert_iso: str | None = None
         self._save_state_locked()
 
@@ -867,6 +872,50 @@ class QueueTracker:
                 if not was_sr_active:
                     sr_log_msg = f"偵測到進入秘境：{sr_info['name']}（{sr_info['label']} {sr_info['timer_text']}）"
 
+                if (
+                    self.secret_realm_entered_expiry_ts is not None
+                    and abs(expiry_ts - self.secret_realm_entered_expiry_ts) > 60
+                ):
+                    self.secret_realm_entered_expiry_ts = None
+                already_notified_enter = (
+                    self.secret_realm_entered_expiry_ts is not None
+                    and abs(expiry_ts - self.secret_realm_entered_expiry_ts) <= 60
+                )
+                if cfg.secret_realm_enter_alert_enabled and not already_notified_enter:
+                    self.secret_realm_entered_expiry_ts = expiry_ts
+                    if rem_sec > warn_sec or not cfg.secret_realm_alert_enabled:
+                        warn_text = (
+                            f"低於 **{cfg.secret_realm_warn_minutes} 分鐘** 時會標記提醒你。"
+                            if cfg.secret_realm_alert_enabled
+                            else "倒數警告目前已關閉。"
+                        )
+                        notifications.append(
+                            (
+                                f"🟣 已進入秘境：{sr_info['name']}",
+                                f"已偵測到秘境倒數 **{sr_info['label']} {sr_info['timer_text']}**，監控運作正常。\n{warn_text}",
+                                COLOR_SECRET_REALM,
+                                [
+                                    {"name": "秘境地點", "value": sr_info["name"], "inline": True},
+                                    {
+                                        "name": "目前倒數",
+                                        "value": f"{sr_info['label']} {sr_info['timer_text']}",
+                                        "inline": True,
+                                    },
+                                    {
+                                        "name": "倒數警告",
+                                        "value": (
+                                            f"低於 {cfg.secret_realm_warn_minutes} 分鐘"
+                                            if cfg.secret_realm_alert_enabled
+                                            else "已關閉"
+                                        ),
+                                        "inline": True,
+                                    },
+                                ],
+                                False,
+                                href or None,
+                            )
+                        )
+
                 if cfg.secret_realm_alert_enabled and rem_sec <= warn_sec and not already_warned:
                     self.secret_realm_warned_expiry_ts = expiry_ts
                     self.secret_realm_last_alert_iso = now_iso
@@ -1110,6 +1159,11 @@ def send_test_notification(config: BotConfig, logger=None) -> tuple[bool, str]:
             {"name": "通知模式", "value": mode_desc, "inline": False},
             {"name": "即將排到門檻", "value": f"第 {cfg.alert_threshold} 位以下", "inline": True},
             {"name": "秘境倒數警告", "value": sr_desc, "inline": True},
+            {
+                "name": "進入秘境通知",
+                "value": "已啟用" if cfg.secret_realm_enter_alert_enabled else "已停用",
+                "inline": True,
+            },
         ],
         mention=bool(cfg.discord_mention),
         webhook_url=cfg.discord_webhook_url,

@@ -354,7 +354,8 @@ class TestSaoQueueNotifier(unittest.TestCase):
             cfg = bot.BotConfig(secret_realm_alert_enabled=True, secret_realm_warn_minutes=99)
             cfg.save_file(cfg_path)
             loaded = bot.BotConfig.load_file(cfg_path)
-            self.assertEqual(loaded.secret_realm_warn_minutes, 60)
+            self.assertEqual(loaded.secret_realm_warn_minutes, 19)
+            self.assertEqual(bot.BotConfig(secret_realm_warn_minutes=0).sanitized().secret_realm_warn_minutes, 1)
 
             events = []
             alerts = []
@@ -365,139 +366,88 @@ class TestSaoQueueNotifier(unittest.TestCase):
                 on_alert=lambda title, msg: alerts.append((title, msg)),
             )
 
-            t0 = 1_700_000_000.0
-            # Enter secret realm with 19:54 left (> 5 min) -> no alert yet
-            tracker.record_update(
-                {
+            def sr_payload(timer_text, remaining):
+                return {
                     "pos": "",
-                    "raw": "第 15 層 · 深層礦坑秘境 Lv28-30 瘴氣 19:54",
+                    "raw": f"第 15 層 · 深層礦坑秘境 Lv28-30 瘴氣 {timer_text}",
                     "secret_realm": {
                         "active": True,
                         "name": "第 15 層 · 深層礦坑秘境",
                         "label": "瘴氣",
-                        "timer_text": "19:54",
-                        "remaining_sec": 1194,
+                        "timer_text": timer_text,
+                        "remaining_sec": remaining,
                     },
-                },
-                now_ts=t0,
-            )
-            self.assertEqual(len(events), 0)
+                }
+
+            t0 = 1_700_000_000.0
+            # Enter secret realm with 19:54 left (> 5 min) -> one enter notice, no mention
+            tracker.record_update(sr_payload("19:54", 1194), now_ts=t0)
+            self.assertEqual(len(events), 1)
+            self.assertIn("已進入秘境", events[-1]["title"])
+            self.assertFalse(events[-1]["mention"])
+            self.assertEqual(len(alerts), 0)
             self.assertIsNotNone(tracker.get_snapshot()["secret_realm"])
 
-            # Countdown drops to 04:59 (<= 5 min) -> triggers Discord + tray alert
-            t1 = t0 + 895
-            tracker.record_update(
-                {
-                    "pos": "",
-                    "raw": "第 15 層 · 深層礦坑秘境 Lv28-30 瘴氣 04:59",
-                    "secret_realm": {
-                        "active": True,
-                        "name": "第 15 層 · 深層礦坑秘境",
-                        "label": "瘴氣",
-                        "timer_text": "04:59",
-                        "remaining_sec": 299,
-                    },
-                },
-                now_ts=t1,
-            )
+            # Same run heartbeat -> no duplicate enter notice
+            tracker.record_update(sr_payload("19:30", 1170), now_ts=t0 + 24)
             self.assertEqual(len(events), 1)
+
+            # Countdown drops to 04:59 (<= 5 min) -> triggers mention alert
+            t1 = t0 + 895
+            tracker.record_update(sr_payload("04:59", 299), now_ts=t1)
+            self.assertEqual(len(events), 2)
             self.assertIn("秘境瘴氣警告", events[-1]["title"])
             self.assertIn("低於 5 分鐘", events[-1]["title"])
             self.assertTrue(events[-1]["mention"])
             self.assertEqual(len(alerts), 1)
 
-            # Switch briefly to another tab (secret_realm=None) and switch back during same run -> no duplicate alert
+            # Switch tab and back during same run -> no duplicate enter/warn alerts
             tracker.record_update({"pos": "", "raw": "角色頁面", "secret_realm": None}, now_ts=t1 + 20)
             self.assertIsNone(tracker.get_snapshot()["secret_realm"])
-
-            tracker.record_update(
-                {
-                    "pos": "",
-                    "raw": "第 15 層 · 深層礦坑秘境 Lv28-30 瘴氣 04:19",
-                    "secret_realm": {
-                        "active": True,
-                        "name": "第 15 層 · 深層礦坑秘境",
-                        "label": "瘴氣",
-                        "timer_text": "04:19",
-                        "remaining_sec": 259,
-                    },
-                },
-                now_ts=t1 + 40,
-            )
-            self.assertEqual(len(events), 1)
-
-            # Adjust console threshold from 5 min -> 3 min while 04:19 remains -> should re-arm and alert at 02:59
-            tracker.update_config(bot.BotConfig(secret_realm_alert_enabled=True, secret_realm_warn_minutes=3))
-            tracker.record_update(
-                {
-                    "pos": "",
-                    "raw": "第 15 層 · 深層礦坑秘境 Lv28-30 瘴氣 02:59",
-                    "secret_realm": {
-                        "active": True,
-                        "name": "第 15 層 · 深層礦坑秘境",
-                        "label": "瘴氣",
-                        "timer_text": "02:59",
-                        "remaining_sec": 179,
-                    },
-                },
-                now_ts=t1 + 120,
-            )
+            tracker.record_update(sr_payload("04:19", 259), now_ts=t1 + 40)
             self.assertEqual(len(events), 2)
+
+            # Lower threshold from 5 -> 3 min -> re-arm and alert at 02:59
+            tracker.update_config(bot.BotConfig(secret_realm_alert_enabled=True, secret_realm_warn_minutes=3))
+            tracker.record_update(sr_payload("02:59", 179), now_ts=t1 + 120)
+            self.assertEqual(len(events), 3)
             self.assertIn("低於 3 分鐘", events[-1]["title"])
 
-            # New secret realm run starts at 19:58 and drops below 3 min -> alerts again
+            # New secret realm run starts at 19:58 -> enter notice again, then warn below 3 min
             t2 = t1 + 600
-            tracker.record_update(
-                {
-                    "pos": "",
-                    "raw": "第 15 層 · 深層礦坑秘境 Lv28-30 瘴氣 19:58",
-                    "secret_realm": {
-                        "active": True,
-                        "name": "第 15 層 · 深層礦坑秘境",
-                        "label": "瘴氣",
-                        "timer_text": "19:58",
-                        "remaining_sec": 1198,
-                    },
-                },
-                now_ts=t2,
-            )
-            tracker.record_update(
-                {
-                    "pos": "",
-                    "raw": "第 15 層 · 深層礦坑秘境 Lv28-30 瘴氣 02:50",
-                    "secret_realm": {
-                        "active": True,
-                        "name": "第 15 層 · 深層礦坑秘境",
-                        "label": "瘴氣",
-                        "timer_text": "02:50",
-                        "remaining_sec": 170,
-                    },
-                },
-                now_ts=t2 + 1028,
-            )
-            self.assertEqual(len(events), 3)
+            tracker.record_update(sr_payload("19:58", 1198), now_ts=t2)
+            self.assertEqual(len(events), 4)
+            self.assertIn("已進入秘境", events[-1]["title"])
+            tracker.record_update(sr_payload("02:50", 170), now_ts=t2 + 1028)
+            self.assertEqual(len(events), 5)
+            self.assertTrue(events[-1]["mention"])
 
             # Periodic stale cleanup clears display after 45s without updates
             tracker.check_periodic(now_ts=t2 + 1028 + 50)
             self.assertIsNone(tracker.get_snapshot()["secret_realm"])
 
-            # Disabled alert -> no notification
-            tracker.update_config(bot.BotConfig(secret_realm_alert_enabled=False, secret_realm_warn_minutes=10))
-            tracker.record_update(
-                {
-                    "pos": "",
-                    "raw": "第 15 層 · 深層礦坑秘境 Lv28-30 瘴氣 02:00",
-                    "secret_realm": {
-                        "active": True,
-                        "name": "第 15 層 · 深層礦坑秘境",
-                        "label": "瘴氣",
-                        "timer_text": "02:00",
-                        "remaining_sec": 120,
-                    },
-                },
-                now_ts=t2 + 2000,
+            # Disabled alert + disabled enter notice -> no notification
+            tracker.update_config(
+                bot.BotConfig(
+                    secret_realm_alert_enabled=False,
+                    secret_realm_enter_alert_enabled=False,
+                    secret_realm_warn_minutes=10,
+                )
             )
-            self.assertEqual(len(events), 3)
+            tracker.record_update(sr_payload("19:00", 1140), now_ts=t2 + 3000)
+            tracker.record_update(sr_payload("02:00", 120), now_ts=t2 + 4000)
+            self.assertEqual(len(events), 5)
+
+            # Already below threshold on first detection -> only the mention alert (no double card)
+            events2 = []
+            tracker2 = bot.QueueTracker(
+                config=bot.BotConfig(secret_realm_alert_enabled=True, secret_realm_warn_minutes=5),
+                status_file=os.path.join(tmpdir, "status2.json"),
+                notifier=lambda **kw: events2.append(kw) or True,
+            )
+            tracker2.record_update(sr_payload("03:00", 180), now_ts=t0)
+            self.assertEqual(len(events2), 1)
+            self.assertTrue(events2[-1]["mention"])
 
     def test_server_websocket_and_http(self):
         events = []

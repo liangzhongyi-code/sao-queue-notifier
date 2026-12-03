@@ -482,8 +482,8 @@ class SaoQueueNotifierApp:
         self.root = root
         self.instance_guard = instance_guard
         self.root.title(f"SAO 練功排隊通知器 {APP_VERSION}")
-        self.root.geometry("740x895")
-        self.root.minsize(680, 800)
+        self.root.geometry("740x790")
+        self.root.minsize(680, 720)
         self.root.configure(bg=BG_MAIN)
 
         self.app_dir = get_app_dir()
@@ -703,22 +703,83 @@ class SaoQueueNotifierApp:
         self.progress_bar = RoundedProgressBar(prog_wrap, bg=BG_CARD)
         self.progress_bar.pack(fill="x")
 
-        # Settings Card
-        cfg_card_wrap = RoundedCard(outer, radius=14, padx=18, pady=14)
+        # Settings Card（分頁式：主頁／排隊通知／秘境通知／防呆與系統）
+        cfg_card_wrap = RoundedCard(outer, radius=14, padx=18, pady=12)
         cfg_card_wrap.pack(fill="x", pady=(0, 12))
         cfg_card = cfg_card_wrap.body
 
-        tk.Label(
-            cfg_card, text="Discord 與通知設定", bg=BG_CARD, fg=FG_TEXT, font=("Microsoft JhengHei UI", 11, "bold")
-        ).pack(anchor="w", pady=(0, 10))
-
-        # Webhook row
-        tk.Label(cfg_card, text="Discord Webhook 網址（必填）", bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 9)).pack(
-            anchor="w"
-        )
-        wh_row = tk.Frame(cfg_card, bg=BG_CARD)
-        wh_row.pack(fill="x", pady=(3, 10))
         self.var_webhook = tk.StringVar()
+        self.var_mention = tk.StringVar()
+        self.var_mention.trace_add("write", lambda *_args: self._refresh_mention_hint())
+        self.var_mode = tk.StringVar(value="milestone")
+        self.var_interval = tk.StringVar()
+        self.var_threshold = tk.StringVar()
+        self.var_stale = tk.StringVar()
+        self.var_port = tk.StringVar()
+        self.var_minimize_to_tray = tk.BooleanVar(value=True)
+        self.var_idle_alert = tk.BooleanVar(value=True)
+        self.var_autostart = tk.BooleanVar(value=is_autostart_enabled())
+        self.var_secret_realm_alert = tk.BooleanVar(value=True)
+        self.var_secret_realm_enter_alert = tk.BooleanVar(value=True)
+        self.var_secret_realm_warn_min = tk.StringVar(value="5")
+
+        tab_bar = tk.Frame(cfg_card, bg=BG_CARD)
+        tab_bar.pack(fill="x", pady=(0, 10))
+        self._tab_buttons: dict[str, RoundedButton] = {}
+        self._tab_frames: dict[str, tk.Frame] = {}
+        self._active_tab = "home"
+        for key, label in (
+            ("home", "主頁（Discord）"),
+            ("queue", "排隊通知"),
+            ("secret", "秘境通知"),
+            ("system", "防呆與系統"),
+        ):
+            btn = RoundedButton(
+                tab_bar,
+                label,
+                lambda k=key: self._switch_tab(k),
+                bg="#1E293B",
+                hover="#334155",
+                fg=FG_MUTED,
+                height=30,
+                padx=12,
+            )
+            btn.pack(side="left", padx=(0, 6))
+            self._tab_buttons[key] = btn
+
+        tab_area = tk.Frame(cfg_card, bg=BG_CARD)
+        tab_area.pack(fill="x")
+        tab_area.grid_columnconfigure(0, weight=1)
+        for key in ("home", "queue", "secret", "system"):
+            fr = tk.Frame(tab_area, bg=BG_CARD)
+            fr.grid(row=0, column=0, sticky="nsew")
+            self._tab_frames[key] = fr
+
+        def _hint(parent, text, pady=(2, 6)):
+            tk.Label(
+                parent,
+                text=text,
+                bg=BG_CARD,
+                fg=FG_MUTED,
+                font=("Microsoft JhengHei UI", 8),
+                anchor="w",
+                justify="left",
+                wraplength=640,
+            ).pack(anchor="w", pady=pady)
+
+        def _save_button_row(parent):
+            row = tk.Frame(parent, bg=BG_CARD)
+            row.pack(fill="x", pady=(8, 0))
+            RoundedButton(row, "儲存並套用", self._on_save_apply, bg="#0D9488", hover="#0F766E").pack(side="left")
+            return row
+
+        # ---- 主頁：Discord ----
+        home = self._tab_frames["home"]
+        tk.Label(
+            home, text="Discord Webhook 網址（必填）", bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 9)
+        ).pack(anchor="w")
+        wh_row = tk.Frame(home, bg=BG_CARD)
+        wh_row.pack(fill="x", pady=(3, 8))
         self.ent_webhook = self._make_entry(wh_row, self.var_webhook, show="*")
         self.ent_webhook.pack(side="left", fill="x", expand=True, ipady=5)
         self.btn_toggle_wh = RoundedButton(
@@ -726,31 +787,53 @@ class SaoQueueNotifierApp:
         )
         self.btn_toggle_wh.pack(side="left", padx=(8, 0))
 
-        # Mention row + live validation hint
+        tk.Label(home, text="提醒對象（選填）", bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 9)).pack(
+            anchor="w"
+        )
+        self._make_entry(home, self.var_mention).pack(fill="x", pady=(3, 2), ipady=5)
+        self.lbl_mention_hint = tk.Label(
+            home, text="", bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 8), anchor="w"
+        )
+        self.lbl_mention_hint.pack(anchor="w", pady=(0, 8))
+
+        btn_row1 = tk.Frame(home, bg=BG_CARD)
+        btn_row1.pack(fill="x")
+        RoundedButton(btn_row1, "儲存並套用", self._on_save_apply, bg="#0D9488", hover="#0F766E").pack(
+            side="left", padx=(0, 8)
+        )
+        self.btn_test = RoundedButton(
+            btn_row1, "測試 Discord 通知", self._on_test_discord, bg="#2563EB", hover="#1D4ED8"
+        )
+        self.btn_test.pack(side="left", padx=(0, 8))
+        self.btn_toggle_srv = RoundedButton(
+            btn_row1, "停止監控", self._on_toggle_server, bg="#334155", hover="#475569"
+        )
+        self.btn_toggle_srv.pack(side="left", padx=(0, 8))
+        RoundedButton(btn_row1, "結束程式", self._quit_app, bg="#991B1B", hover="#7F1D1D").pack(side="right")
+
+        tm_row = tk.Frame(home, bg=BG_CARD)
+        tm_row.pack(fill="x", pady=(10, 0))
         tk.Label(
-            cfg_card,
-            text="提醒對象（選填）",
+            tm_row,
+            text="瀏覽器端：需安裝 Tampermonkey 並裝入回報腳本（只需裝一次）",
             bg=BG_CARD,
             fg=FG_MUTED,
             font=("Microsoft JhengHei UI", 9),
-        ).pack(anchor="w")
-        self.var_mention = tk.StringVar()
-        self.var_mention.trace_add("write", lambda *_args: self._refresh_mention_hint())
-        self._make_entry(cfg_card, self.var_mention).pack(fill="x", pady=(3, 2), ipady=5)
-        self.lbl_mention_hint = tk.Label(
-            cfg_card,
-            text="",
-            bg=BG_CARD,
-            fg=FG_MUTED,
-            font=("Microsoft JhengHei UI", 8),
-        )
-        self.lbl_mention_hint.pack(anchor="w", pady=(0, 9))
+        ).pack(side="left")
+        RoundedButton(
+            tm_row, "複製油猴腳本", self._on_copy_userscript, bg="#1E293B", hover="#334155", height=28, padx=10
+        ).pack(side="right", padx=(8, 0))
+        RoundedButton(
+            tm_row, "一鍵安裝油猴腳本", self._on_open_userscript, bg="#0284C7", hover="#0369A1", height=28, padx=10
+        ).pack(side="right")
 
-        # Mode row
-        tk.Label(cfg_card, text="通知模式", bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 9)).pack(anchor="w")
-        mode_row = tk.Frame(cfg_card, bg=BG_CARD)
-        mode_row.pack(fill="x", pady=(3, 10))
-        self.var_mode = tk.StringVar(value="milestone")
+        # ---- 排隊通知 ----
+        queue_tab = self._tab_frames["queue"]
+        tk.Label(queue_tab, text="通知模式", bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 9)).pack(
+            anchor="w"
+        )
+        mode_row = tk.Frame(queue_tab, bg=BG_CARD)
+        mode_row.pack(fill="x", pady=(3, 8))
         ttk.Radiobutton(
             mode_row,
             text="里程碑模式（整百 300/200/100 → 50 → 每10位）",
@@ -764,129 +847,87 @@ class SaoQueueNotifierApp:
             variable=self.var_mode,
         ).pack(side="left", padx=(14, 0))
 
-        # Numeric fields row
-        num_row = tk.Frame(cfg_card, bg=BG_CARD)
+        num_row = tk.Frame(queue_tab, bg=BG_CARD)
         num_row.pack(fill="x", pady=(0, 4))
-
-        self.var_interval = tk.StringVar()
-        self.var_threshold = tk.StringVar()
-        self.var_stale = tk.StringVar()
-        self.var_port = tk.StringVar()
-
         for label_text, var in [
             ("定時秒數(預設60)", self.var_interval),
             ("緊急提醒門檻(預設10)", self.var_threshold),
             ("斷線逾時秒(預設180)", self.var_stale),
-            ("本機埠號(預設18765)", self.var_port),
         ]:
             col = tk.Frame(num_row, bg=BG_CARD)
             col.pack(side="left", fill="x", expand=True, padx=(0, 8))
-            tk.Label(col, text=label_text, bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 9)).pack(anchor="w")
+            tk.Label(col, text=label_text, bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 9)).pack(
+                anchor="w"
+            )
             self._make_entry(col, var, width=10).pack(fill="x", pady=(3, 0), ipady=4)
+        _hint(queue_tab, "※ 緊急提醒門檻：排到前幾位時標記提醒；斷線逾時：排隊中超過此秒數沒收到瀏覽器更新就警告。")
+        _save_button_row(queue_tab)
 
+        # ---- 秘境通知 ----
+        secret_tab = self._tab_frames["secret"]
+        _hint(secret_tab, "瘴氣每層 20 分鐘，倒數低於設定分鐘時會標記提醒你；時間到會被上 Debuff。", pady=(0, 8))
+        ttk.Checkbutton(
+            secret_tab,
+            text="進入秘境時發送通知（確認程式有偵測到秘境，不會標記提醒）",
+            variable=self.var_secret_realm_enter_alert,
+        ).pack(anchor="w", pady=(0, 6))
+        sr_row = tk.Frame(secret_tab, bg=BG_CARD)
+        sr_row.pack(fill="x", pady=(0, 2))
+        ttk.Checkbutton(
+            sr_row,
+            text="啟用秘境倒數警告（紫色框／瘴氣），低於",
+            variable=self.var_secret_realm_alert,
+            command=self._sync_sr_entry_state,
+        ).pack(side="left")
+        self.ent_sr_warn_min = self._make_entry(sr_row, self.var_secret_realm_warn_min, width=4)
+        self.ent_sr_warn_min.configure(justify="center")
+        self.ent_sr_warn_min.pack(side="left", padx=(6, 6), ipady=2)
         tk.Label(
-            cfg_card,
-            text="※ 本機埠號預設為 18765（需與油猴腳本一致），一般情況無需修改；留空按儲存會自動恢復預設值。",
+            sr_row,
+            text="分鐘時標記通知（可設 1～19，預設 5）",
             bg=BG_CARD,
             fg=FG_MUTED,
-            font=("Microsoft JhengHei UI", 8),
-        ).pack(anchor="w", pady=(2, 8))
+            font=("Microsoft JhengHei UI", 9),
+        ).pack(side="left")
+        _save_button_row(secret_tab)
 
-        # Checkboxes: tray, idle alert, autostart
-        self.var_minimize_to_tray = tk.BooleanVar(value=True)
-        self.var_idle_alert = tk.BooleanVar(value=True)
-        self.var_autostart = tk.BooleanVar(value=is_autostart_enabled())
-
-        chk_grid = tk.Frame(cfg_card, bg=BG_CARD)
-        chk_grid.pack(fill="x", pady=(0, 12))
-
-        chk_row1 = tk.Frame(chk_grid, bg=BG_CARD)
-        chk_row1.pack(fill="x", pady=(0, 4))
+        # ---- 防呆與系統 ----
+        system_tab = self._tab_frames["system"]
+        ttk.Checkbutton(
+            system_tab,
+            text="啟用角色發呆防踢警告（偵測到「開始發呆」或「我還在」彈窗時立即通知）",
+            variable=self.var_idle_alert,
+        ).pack(anchor="w", pady=(0, 6))
         chk_tray_text = (
             "按 X 關閉時縮到右下角背景執行"
             if HAS_TRAY
             else "系統匣背景執行（僅打包版 .exe 啟用）"
         )
+        sys_row = tk.Frame(system_tab, bg=BG_CARD)
+        sys_row.pack(fill="x", pady=(0, 6))
         ttk.Checkbutton(
-            chk_row1,
+            sys_row,
             text=chk_tray_text,
             variable=self.var_minimize_to_tray,
             state="normal" if HAS_TRAY else "disabled",
         ).pack(side="left")
-
         ttk.Checkbutton(
-            chk_row1,
+            sys_row,
             text="開機自動啟動（自動縮在右下角待命）",
             variable=self.var_autostart,
             command=self._on_toggle_autostart,
             state="normal" if sys.platform.startswith("win") else "disabled",
         ).pack(side="left", padx=(18, 0))
-
-        chk_row2 = tk.Frame(chk_grid, bg=BG_CARD)
-        chk_row2.pack(fill="x", pady=(0, 4))
-        ttk.Checkbutton(
-            chk_row2,
-            text="啟用角色發呆防踢警告（偵測到「開始發呆」或「我還在」彈窗時立即通知）",
-            variable=self.var_idle_alert,
-        ).pack(side="left")
-
-        self.var_secret_realm_alert = tk.BooleanVar(value=True)
-        self.var_secret_realm_warn_min = tk.StringVar(value="5")
-        chk_row3 = tk.Frame(chk_grid, bg=BG_CARD)
-        chk_row3.pack(fill="x")
-        ttk.Checkbutton(
-            chk_row3,
-            text="啟用秘境倒數警告（紫色框／瘴氣），低於",
-            variable=self.var_secret_realm_alert,
-            command=self._sync_sr_entry_state,
-        ).pack(side="left")
-        self.ent_sr_warn_min = self._make_entry(chk_row3, self.var_secret_realm_warn_min, width=4)
-        self.ent_sr_warn_min.configure(justify="center")
-        self.ent_sr_warn_min.pack(side="left", padx=(6, 6), ipady=2)
+        port_row = tk.Frame(system_tab, bg=BG_CARD)
+        port_row.pack(fill="x")
         tk.Label(
-            chk_row3,
-            text="分鐘時通知（預設 5，可設 1～60）",
-            bg=BG_CARD,
-            fg=FG_MUTED,
-            font=("Microsoft JhengHei UI", 9),
+            port_row, text="本機埠號(預設18765)", bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 9)
         ).pack(side="left")
+        self._make_entry(port_row, self.var_port, width=10).pack(side="left", padx=(8, 0), ipady=4)
+        _hint(system_tab, "※ 埠號需與油猴腳本一致，一般情況無需修改；留空按儲存會自動恢復預設值。")
+        _save_button_row(system_tab)
 
-        # Action buttons row
-        btn_row1 = tk.Frame(cfg_card, bg=BG_CARD)
-        btn_row1.pack(fill="x")
-
-        RoundedButton(
-            btn_row1, "儲存並套用", self._on_save_apply, bg="#0D9488", hover="#0F766E"
-        ).pack(side="left", padx=(0, 8))
-        self.btn_test = RoundedButton(
-            btn_row1, "測試 Discord 通知", self._on_test_discord, bg="#2563EB", hover="#1D4ED8"
-        )
-        self.btn_test.pack(side="left", padx=(0, 8))
-        self.btn_toggle_srv = RoundedButton(
-            btn_row1, "停止監控", self._on_toggle_server, bg="#334155", hover="#475569"
-        )
-        self.btn_toggle_srv.pack(side="left", padx=(0, 8))
-        RoundedButton(
-            btn_row1, "結束程式", self._quit_app, bg="#991B1B", hover="#7F1D1D"
-        ).pack(side="right")
-
-        # Tampermonkey helper card
-        tm_card_wrap = RoundedCard(outer, radius=14, padx=16, pady=10)
-        tm_card_wrap.pack(fill="x", pady=(0, 12))
-        tm_card = tm_card_wrap.body
-        tk.Label(
-            tm_card,
-            text="瀏覽器端：需安裝 Tampermonkey 並裝入回報腳本（只需裝一次）",
-            bg=BG_CARD,
-            fg=FG_MUTED,
-            font=("Microsoft JhengHei UI", 9),
-        ).pack(side="left")
-        RoundedButton(
-            tm_card, "複製油猴腳本", self._on_copy_userscript, bg="#1E293B", hover="#334155", height=30, padx=11
-        ).pack(side="right", padx=(8, 0))
-        RoundedButton(
-            tm_card, "一鍵安裝油猴腳本", self._on_open_userscript, bg="#0284C7", hover="#0369A1", height=30, padx=11
-        ).pack(side="right")
+        self._switch_tab("home")
 
         # Log panel
         log_card_wrap = RoundedCard(outer, radius=14, padx=14, pady=10)
@@ -1044,6 +1085,20 @@ class SaoQueueNotifierApp:
         except Exception:
             pass
 
+    def _switch_tab(self, key: str):
+        if key not in self._tab_frames:
+            return
+        self._active_tab = key
+        self._tab_frames[key].tkraise()
+        for k, btn in self._tab_buttons.items():
+            if k == key:
+                if k == "secret":
+                    btn.configure(bg="#7E22CE", hover="#6B21A8", fg="#FFFFFF")
+                else:
+                    btn.configure(bg="#0D9488", hover="#0F766E", fg="#FFFFFF")
+            else:
+                btn.configure(bg="#1E293B", hover="#334155", fg=FG_MUTED)
+
     def _sync_sr_entry_state(self):
         enabled = bool(self.var_secret_realm_alert.get())
         self.ent_sr_warn_min.configure(
@@ -1064,6 +1119,7 @@ class SaoQueueNotifierApp:
         self.var_minimize_to_tray.set(bool(c.minimize_to_tray))
         self.var_idle_alert.set(bool(c.idle_alert_enabled))
         self.var_secret_realm_alert.set(bool(c.secret_realm_alert_enabled))
+        self.var_secret_realm_enter_alert.set(bool(c.secret_realm_enter_alert_enabled))
         self.var_secret_realm_warn_min.set(str(c.secret_realm_warn_minutes))
         self._sync_sr_entry_state()
         self._refresh_mention_hint()
@@ -1098,6 +1154,7 @@ class SaoQueueNotifierApp:
             idle_alert_cooldown_sec=self.config.idle_alert_cooldown_sec,
             secret_realm_alert_enabled=bool(self.var_secret_realm_alert.get()),
             secret_realm_warn_minutes=sr_warn_min,
+            secret_realm_enter_alert_enabled=bool(self.var_secret_realm_enter_alert.get()),
         ).sanitized()
 
         self.var_port.set(str(cfg.port))
@@ -1302,7 +1359,7 @@ class SaoQueueNotifierApp:
             self.lbl_pos_caption.configure(text=f"秘境倒數計時（{sr_label}）")
             self.status_card.set_style(accent_top=sr_color, border=sr_color)
             self.lbl_pos.configure(text=f"{sr_label} {sr_timer}", fg=sr_color)
-            denom = max(1200, warn_min * 60, rem_sec)
+            denom = max(1200, rem_sec)
             ratio = max(0.03, min(1.0, rem_sec / denom)) if rem_sec > 0 else 0.0
             warn_tag = "⚠ 已低於警告區間！" if is_sr_warn else "倒數監控中"
             self.lbl_prog.configure(

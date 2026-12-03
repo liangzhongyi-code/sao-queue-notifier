@@ -105,12 +105,25 @@ class TestUpdater(unittest.TestCase):
         self.assertNotIn("_MEIPASS2", cleaned)
         self.assertNotIn("_PYI_ARCHIVE_FILE", cleaned)
 
+        path_cleaned = updater.clean_restart_env(
+            {"Path": os.pathsep.join([r"C:\Windows", r"C:\Temp\_MEI9999", r"C:\Tools"])}
+        )
+        self.assertNotIn("_MEI", path_cleaned["Path"])
+        self.assertIn(r"C:\Tools", path_cleaned["Path"])
+
         script = updater.build_windows_updater_script(
-            4321, r"C:\Users\測試\SAOQueueNotifier.exe", r"C:\Users\測試\SAOQueueNotifier.exe.new"
+            4321,
+            r"C:\Users\測試\SAOQueueNotifier.exe",
+            r"C:\Users\測試\SAOQueueNotifier.exe.new",
+            parent_pid=1234,
+            log_path=r"C:\Users\測試\data\last_update.log",
         )
         self.assertIn("$pidToWait = 4321", script)
+        self.assertIn("$parentPid = 1234", script)
         self.assertIn("Move-Item -LiteralPath $source -Destination $target -Force", script)
         self.assertIn("Start-Process -FilePath $target", script)
+        self.assertIn("explorer.exe", script)
+        self.assertIn("Write-Log", script)
         self.assertNotIn("find /I", script)
 
         if sys.platform.startswith("win"):
@@ -118,12 +131,15 @@ class TestUpdater(unittest.TestCase):
                 target = os.path.join(tmpdir, "SAOQueueNotifier.exe")
                 source = os.path.join(tmpdir, "SAOQueueNotifier.exe.new")
                 ps1 = os.path.join(tmpdir, "run_update.ps1")
+                log_file = os.path.join(tmpdir, "data", "last_update.log")
                 with open(target, "wb") as f:
                     f.write(b"OLD")
                 with open(source, "wb") as f:
                     f.write(b"NEW_VERSION_DATA")
                 # 使用不存在的 PID 模擬剛退出的程式，實跑 PowerShell 替換與自刪
-                ps_content = updater.build_windows_updater_script(999999, target, source, launch_after=False)
+                ps_content = updater.build_windows_updater_script(
+                    999999, target, source, launch_after=False, parent_pid=999998, log_path=log_file
+                )
                 with open(ps1, "w", encoding="utf-8-sig") as f:
                     f.write(ps_content)
                 res = subprocess.run(
@@ -147,6 +163,9 @@ class TestUpdater(unittest.TestCase):
                     self.assertEqual(f.read(), b"NEW_VERSION_DATA")
                 self.assertFalse(os.path.exists(source))
                 self.assertFalse(os.path.exists(ps1))
+                self.assertTrue(os.path.exists(log_file))
+                with open(log_file, "r", encoding="utf-8-sig") as f:
+                    self.assertIn("Move-Item succeeded", f.read())
 
     def test_mention_validation_and_single_instance(self):
         self.assertEqual(win_utils.validate_mention_input("")[0], "empty")
