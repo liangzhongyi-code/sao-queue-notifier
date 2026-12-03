@@ -23,6 +23,7 @@ COLOR_ALERT = 0xF59E0B        # 橘：即將排到
 COLOR_SUCCESS = 0x10B981      # 綠：排隊完成 / 恢復連線 / 更新結束
 COLOR_DANGER = 0xEF4444       # 紅：斷線逾時
 COLOR_MAINTENANCE = 0xA855F7  # 紫：伺服器維護／更新中
+COLOR_SECRET_REALM = 0x9333EA # 深紫：秘境瘴氣倒數警告
 
 MAINTENANCE_KEYWORDS = (
     "世界暫停中",
@@ -86,6 +87,8 @@ class BotConfig:
     minimize_to_tray: bool = True
     idle_alert_enabled: bool = True
     idle_alert_cooldown_sec: int = 20
+    secret_realm_alert_enabled: bool = True
+    secret_realm_warn_minutes: int = 5
 
     def sanitized(self) -> "BotConfig":
         mode = (self.report_mode or "milestone").strip().lower()
@@ -105,11 +108,14 @@ class BotConfig:
             minimize_to_tray=bool(self.minimize_to_tray),
             idle_alert_enabled=bool(self.idle_alert_enabled),
             idle_alert_cooldown_sec=max(5, int(self.idle_alert_cooldown_sec)),
+            secret_realm_alert_enabled=bool(self.secret_realm_alert_enabled),
+            secret_realm_warn_minutes=max(1, min(60, int(self.secret_realm_warn_minutes))),
         )
 
     @classmethod
     def from_env(cls) -> "BotConfig":
         idle_env = os.getenv("IDLE_ALERT_ENABLED", "true").strip().lower()
+        sr_env = os.getenv("SECRET_REALM_ALERT_ENABLED", "true").strip().lower()
         return cls(
             host=os.getenv("HOST", "0.0.0.0"),
             port=int(os.getenv("PORT", "18765")),
@@ -123,6 +129,8 @@ class BotConfig:
             tz_offset_hours=float(os.getenv("TZ_OFFSET_HOURS", "8")),
             idle_alert_enabled=idle_env not in ("0", "false", "no", "off"),
             idle_alert_cooldown_sec=int(os.getenv("IDLE_ALERT_COOLDOWN_SEC", "20")),
+            secret_realm_alert_enabled=sr_env not in ("0", "false", "no", "off"),
+            secret_realm_warn_minutes=int(os.getenv("SECRET_REALM_WARN_MINUTES", "5")),
         ).sanitized()
 
     @classmethod
@@ -183,6 +191,79 @@ def calc_next_notify_pos(current_pos: int, alert_threshold: int = 10) -> int | N
     if current_pos > alert_threshold:
         next_step = ((current_pos - 1) // 10) * 10
         return max(alert_threshold, next_step)
+    return None
+
+
+def format_countdown(seconds: int) -> str:
+    sec = max(0, int(seconds))
+    hours, rem = divmod(sec, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def parse_timer_seconds(timer_text: str) -> int | None:
+    text = (timer_text or "").strip()
+    if not text or ":" not in text:
+        return None
+    parts = text.split(":")
+    if len(parts) not in (2, 3) or not all(p.isdigit() for p in parts):
+        return None
+    nums = [int(p) for p in parts]
+    if len(nums) == 2:
+        m, s = nums
+        return m * 60 + s if 0 <= s < 60 else None
+    h, m, s = nums
+    return h * 3600 + m * 60 + s if (0 <= m < 60 and 0 <= s < 60) else None
+
+
+def parse_secret_realm(data: dict, raw: str = "") -> dict | None:
+    """
+    解析瀏覽器回報的秘境倒數資訊（優先讀取結構化 secret_realm，其次嘗試由 raw 補抓）。
+    """
+    sr = data.get("secret_realm") if isinstance(data, dict) else None
+    if isinstance(sr, dict):
+        if not sr.get("active", True):
+            return None
+        rem_val = sr.get("remaining_sec")
+        rem_sec: int | None = None
+        if isinstance(rem_val, int) and not isinstance(rem_val, bool) and rem_val >= 0:
+            rem_sec = rem_val
+        elif isinstance(rem_val, str) and rem_val.strip().isdigit():
+            rem_sec = int(rem_val.strip())
+        timer_text = str(sr.get("timer_text", "") or "").strip()[:16]
+        if rem_sec is None and timer_text:
+            rem_sec = parse_timer_seconds(timer_text)
+        if rem_sec is None:
+            return None
+        if not timer_text:
+            timer_text = format_countdown(rem_sec)
+        name = str(sr.get("name", "") or "秘境").strip()[:80] or "秘境"
+        label = str(sr.get("label", "") or "瘴氣").strip()[:24] or "瘴氣"
+        return {
+            "active": True,
+            "name": name,
+            "label": label,
+            "timer_text": timer_text,
+            "remaining_sec": rem_sec,
+        }
+
+    # 若未明確傳入 secret_realm（例如舊版腳本），嘗試從 raw 補抓
+    if (not isinstance(data, dict) or "secret_realm" not in data) and raw:
+        m_timer = re.search(r"(瘴氣|毒霧|瘴毒|詛咒|侵蝕|寒氣|秘境倒數)\s*[：:]?\s*(\d{1,2}:\d{2}(?::\d{2})?)", raw)
+        if m_timer:
+            rem_sec = parse_timer_seconds(m_timer.group(2))
+            if rem_sec is not None:
+                m_name = re.search(r"第\s*\d+\s*層\s*[·・•\-]\s*[^\s]{0,24}[秘祕]境[^\s]{0,12}", raw)
+                name = re.sub(r"\s+", " ", m_name.group(0)).strip() if m_name else "秘境"
+                return {
+                    "active": True,
+                    "name": name[:80],
+                    "label": m_timer.group(1)[:24],
+                    "timer_text": m_timer.group(2)[:16],
+                    "remaining_sec": rem_sec,
+                }
     return None
 
 
@@ -322,6 +403,9 @@ class QueueTracker:
         self.last_idle_event_id: str = ""
         self.last_idle_alert_ts: float = 0.0
         self.last_idle_alert_iso: str | None = None
+        self.secret_realm: dict | None = None
+        self.secret_realm_warned_expiry_ts: float | None = None
+        self.secret_realm_last_alert_iso: str | None = None
         self._save_state_locked()
 
     def _log(self, msg: str):
@@ -342,6 +426,7 @@ class QueueTracker:
     def update_config(self, new_config: BotConfig):
         clean = new_config.sanitized()
         with self.lock:
+            old_warn_min = self.config.secret_realm_warn_minutes
             self.config = clean
             if self.mode == "queuing" and self.latest and self.latest.get("pos") is not None:
                 cur_pos = self.latest["pos"]
@@ -352,9 +437,17 @@ class QueueTracker:
                 )
             else:
                 self.next_notify_pos = None
+            if (
+                self.secret_realm is not None
+                and clean.secret_realm_warn_minutes != old_warn_min
+                and self.secret_realm.get("remaining_sec", 0) > clean.secret_realm_warn_minutes * 60
+            ):
+                self.secret_realm_warned_expiry_ts = None
+                self.secret_realm["warned"] = False
             self._save_state_locked()
+        sr_desc = f"低於{clean.secret_realm_warn_minutes}分" if clean.secret_realm_alert_enabled else "關閉"
         self._log(
-            f"設定已更新：模式={clean.report_mode}，門檻≤{clean.alert_threshold}，斷線逾時={clean.stale_timeout_sec}秒"
+            f"設定已更新：模式={clean.report_mode}，門檻≤{clean.alert_threshold}，斷線逾時={clean.stale_timeout_sec}秒，秘境警告={sr_desc}"
         )
         self._emit_change()
 
@@ -431,6 +524,8 @@ class QueueTracker:
             "next_notify_pos": self.next_notify_pos,
             "active_clients": self.active_clients,
             "last_idle_alert_iso": self.last_idle_alert_iso,
+            "secret_realm": dict(self.secret_realm) if self.secret_realm else None,
+            "last_secret_realm_alert_iso": self.secret_realm_last_alert_iso,
             "first": self.first,
             "latest": self.latest,
             "metrics": metrics,
@@ -509,6 +604,7 @@ class QueueTracker:
         idle_text = str(data.get("idle_text", "") or "").strip()[:200]
         is_maint = detect_maintenance(raw)
         pos = None if is_maint else parse_pos(data.get("pos"), raw)
+        sr_info = None if is_maint else parse_secret_realm(data, raw)
 
         entry = {
             "ts": round(now_ts, 2),
@@ -522,6 +618,7 @@ class QueueTracker:
         notifications: list[tuple] = []
         urgent_alerts: list[tuple[str, str]] = []
         pos_changed = False
+        sr_log_msg: str | None = None
 
         with self.lock:
             cfg = self.config
@@ -747,10 +844,87 @@ class QueueTracker:
                         )
                     )
 
+            if sr_info is not None:
+                was_sr_active = self.secret_realm is not None
+                rem_sec = sr_info["remaining_sec"]
+                warn_sec = cfg.secret_realm_warn_minutes * 60
+                expiry_ts = now_ts + rem_sec
+
+                if self.secret_realm_warned_expiry_ts is not None and (
+                    rem_sec > warn_sec + 15 or abs(expiry_ts - self.secret_realm_warned_expiry_ts) > 60
+                ):
+                    self.secret_realm_warned_expiry_ts = None
+
+                already_warned = (
+                    self.secret_realm_warned_expiry_ts is not None
+                    and abs(expiry_ts - self.secret_realm_warned_expiry_ts) <= 60
+                )
+                self.secret_realm = {
+                    **sr_info,
+                    "updated_ts": round(now_ts, 2),
+                    "warned": already_warned,
+                }
+                if not was_sr_active:
+                    sr_log_msg = f"偵測到進入秘境：{sr_info['name']}（{sr_info['label']} {sr_info['timer_text']}）"
+
+                if cfg.secret_realm_alert_enabled and rem_sec <= warn_sec and not already_warned:
+                    self.secret_realm_warned_expiry_ts = expiry_ts
+                    self.secret_realm_last_alert_iso = now_iso
+                    self.secret_realm["warned"] = True
+                    if rem_sec == 0:
+                        sr_title = f"🟣 秘境{sr_info['label']}時間已到！請立即注意 Debuff"
+                        sr_desc = (
+                            f"`{sr_info['name']}` 的 `{sr_info['label']}` 倒數已歸零，"
+                            "請立即切回遊戲確認，避免持續吃到 Debuff！"
+                        )
+                    else:
+                        sr_title = (
+                            f"🟣 秘境{sr_info['label']}警告！剩餘 {sr_info['timer_text']}"
+                            f"（低於 {cfg.secret_realm_warn_minutes} 分鐘）"
+                        )
+                        sr_desc = (
+                            f"秘境倒數已低於設定的 **{cfg.secret_realm_warn_minutes} 分鐘** 警告區間，"
+                            "時間到將會被套用 Debuff，請盡快處理或撤離！"
+                        )
+                    notifications.append(
+                        (
+                            sr_title,
+                            sr_desc,
+                            COLOR_SECRET_REALM,
+                            [
+                                {"name": "秘境地點", "value": sr_info["name"], "inline": True},
+                                {
+                                    "name": "剩餘倒數",
+                                    "value": f"**{sr_info['label']} {sr_info['timer_text']}**",
+                                    "inline": True,
+                                },
+                                {
+                                    "name": "警告區間",
+                                    "value": f"低於 {cfg.secret_realm_warn_minutes} 分鐘",
+                                    "inline": True,
+                                },
+                            ],
+                            True,
+                            href or None,
+                        )
+                    )
+                    urgent_alerts.append(
+                        (
+                            "秘境倒數警告！",
+                            f"{sr_info['name']}｜{sr_info['label']} 剩餘 {sr_info['timer_text']}"
+                            f"（低於 {cfg.secret_realm_warn_minutes} 分鐘），時間到會上 Debuff！",
+                        )
+                    )
+            elif self.secret_realm is not None:
+                self.secret_realm = None
+                sr_log_msg = "已離開秘境畫面（秘境倒數結束）"
+
             self._save_state_locked()
 
         if pos_changed and pos is not None:
             self._log(f"順位更新：第 {pos} 位")
+        if sr_log_msg:
+            self._log(sr_log_msg)
 
         for args in notifications:
             self._dispatch_notification(*args)
@@ -811,9 +985,15 @@ class QueueTracker:
     def check_periodic(self, now_ts: float | None = None):
         now_ts = time.time() if now_ts is None else now_ts
         notifications: list[tuple] = []
+        state_changed = False
 
         with self.lock:
             cfg = self.config
+            if self.secret_realm is not None and (now_ts - self.secret_realm.get("updated_ts", now_ts)) >= 45:
+                self.secret_realm = None
+                self._save_state_locked()
+                state_changed = True
+
             if self.mode == "maintenance":
                 if self.recovery_since is not None and (now_ts - self.recovery_since) >= cfg.finish_confirm_sec:
                     raw = self.latest.get("raw", "") if self.latest else ""
@@ -821,7 +1001,7 @@ class QueueTracker:
                     notifications.append(self._finish_maintenance_locked(now_ts, raw, href))
                     self._save_state_locked()
             elif self.mode != "queuing":
-                return
+                pass
             elif self.none_since is not None and (now_ts - self.none_since) >= cfg.finish_confirm_sec:
                 raw = self.latest.get("raw", "") if self.latest else ""
                 href = self.latest.get("href", "") if self.latest else ""
@@ -880,7 +1060,7 @@ class QueueTracker:
 
         for args in notifications:
             self._dispatch_notification(*args)
-        if notifications:
+        if notifications or state_changed:
             self._emit_change()
 
     def _dispatch_notification(self, title, description, color, fields, mention, footer):
@@ -917,6 +1097,11 @@ def send_test_notification(config: BotConfig, logger=None) -> tuple[bool, str]:
         if cfg.report_mode == "milestone"
         else f"定時（每 {cfg.report_interval_sec} 秒）"
     )
+    sr_desc = (
+        f"低於 {cfg.secret_realm_warn_minutes} 分鐘時通知"
+        if cfg.secret_realm_alert_enabled
+        else "已停用"
+    )
     return send_discord_embed(
         title="🧪 SAO 排隊通知器測試訊息",
         description="如果你在 Discord 看到這則訊息，代表 Webhook 設定成功！",
@@ -924,6 +1109,7 @@ def send_test_notification(config: BotConfig, logger=None) -> tuple[bool, str]:
         fields=[
             {"name": "通知模式", "value": mode_desc, "inline": False},
             {"name": "即將排到門檻", "value": f"第 {cfg.alert_threshold} 位以下", "inline": True},
+            {"name": "秘境倒數警告", "value": sr_desc, "inline": True},
         ],
         mention=bool(cfg.discord_mention),
         webhook_url=cfg.discord_webhook_url,

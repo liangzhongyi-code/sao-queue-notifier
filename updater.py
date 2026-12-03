@@ -7,7 +7,7 @@ import tempfile
 import urllib.error
 import urllib.request
 
-APP_VERSION = "v1.4.2"
+APP_VERSION = "v1.5.0"
 GITHUB_REPO = "liangzhongyi-code/sao-queue-notifier"
 GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 EXPECTED_ASSET_NAME = "SAOQueueNotifier.exe"

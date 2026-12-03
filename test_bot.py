@@ -315,6 +315,190 @@ class TestSaoQueueNotifier(unittest.TestCase):
             )
             self.assertEqual(len(events), 2)
 
+    def test_secret_realm_parsing_and_alerts(self):
+        self.assertEqual(bot.parse_timer_seconds("19:54"), 1194)
+        self.assertEqual(bot.parse_timer_seconds("04:59"), 299)
+        self.assertEqual(bot.parse_timer_seconds("1:02:03"), 3723)
+        self.assertIsNone(bot.parse_timer_seconds("12:99"))
+        self.assertIsNone(bot.parse_timer_seconds("abc"))
+
+        # Structured payload
+        sr1 = bot.parse_secret_realm(
+            {
+                "secret_realm": {
+                    "active": True,
+                    "name": "第 15 層 · 深層礦坑秘境",
+                    "label": "瘴氣",
+                    "timer_text": "19:54",
+                    "remaining_sec": 1194,
+                }
+            }
+        )
+        self.assertIsNotNone(sr1)
+        self.assertEqual(sr1["name"], "第 15 層 · 深層礦坑秘境")
+        self.assertEqual(sr1["remaining_sec"], 1194)
+
+        # Fallback from raw text when secret_realm key is absent
+        sr2 = bot.parse_secret_realm({}, raw="第 15 層 · 深層礦坑秘境 Lv28-30 瘴氣 04:45 狀態：搜尋怪物中")
+        self.assertIsNotNone(sr2)
+        self.assertEqual(sr2["name"], "第 15 層 · 深層礦坑秘境")
+        self.assertEqual(sr2["label"], "瘴氣")
+        self.assertEqual(sr2["remaining_sec"], 285)
+
+        # Explicit null secret_realm disables fallback
+        self.assertIsNone(bot.parse_secret_realm({"secret_realm": None}, raw="瘴氣 04:45"))
+
+        # Config persistence & clamping
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "config.json")
+            cfg = bot.BotConfig(secret_realm_alert_enabled=True, secret_realm_warn_minutes=99)
+            cfg.save_file(cfg_path)
+            loaded = bot.BotConfig.load_file(cfg_path)
+            self.assertEqual(loaded.secret_realm_warn_minutes, 60)
+
+            events = []
+            alerts = []
+            tracker = bot.QueueTracker(
+                config=bot.BotConfig(secret_realm_alert_enabled=True, secret_realm_warn_minutes=5),
+                status_file=os.path.join(tmpdir, "status.json"),
+                notifier=lambda **kw: events.append(kw) or True,
+                on_alert=lambda title, msg: alerts.append((title, msg)),
+            )
+
+            t0 = 1_700_000_000.0
+            # Enter secret realm with 19:54 left (> 5 min) -> no alert yet
+            tracker.record_update(
+                {
+                    "pos": "",
+                    "raw": "第 15 層 · 深層礦坑秘境 Lv28-30 瘴氣 19:54",
+                    "secret_realm": {
+                        "active": True,
+                        "name": "第 15 層 · 深層礦坑秘境",
+                        "label": "瘴氣",
+                        "timer_text": "19:54",
+                        "remaining_sec": 1194,
+                    },
+                },
+                now_ts=t0,
+            )
+            self.assertEqual(len(events), 0)
+            self.assertIsNotNone(tracker.get_snapshot()["secret_realm"])
+
+            # Countdown drops to 04:59 (<= 5 min) -> triggers Discord + tray alert
+            t1 = t0 + 895
+            tracker.record_update(
+                {
+                    "pos": "",
+                    "raw": "第 15 層 · 深層礦坑秘境 Lv28-30 瘴氣 04:59",
+                    "secret_realm": {
+                        "active": True,
+                        "name": "第 15 層 · 深層礦坑秘境",
+                        "label": "瘴氣",
+                        "timer_text": "04:59",
+                        "remaining_sec": 299,
+                    },
+                },
+                now_ts=t1,
+            )
+            self.assertEqual(len(events), 1)
+            self.assertIn("秘境瘴氣警告", events[-1]["title"])
+            self.assertIn("低於 5 分鐘", events[-1]["title"])
+            self.assertTrue(events[-1]["mention"])
+            self.assertEqual(len(alerts), 1)
+
+            # Switch briefly to another tab (secret_realm=None) and switch back during same run -> no duplicate alert
+            tracker.record_update({"pos": "", "raw": "角色頁面", "secret_realm": None}, now_ts=t1 + 20)
+            self.assertIsNone(tracker.get_snapshot()["secret_realm"])
+
+            tracker.record_update(
+                {
+                    "pos": "",
+                    "raw": "第 15 層 · 深層礦坑秘境 Lv28-30 瘴氣 04:19",
+                    "secret_realm": {
+                        "active": True,
+                        "name": "第 15 層 · 深層礦坑秘境",
+                        "label": "瘴氣",
+                        "timer_text": "04:19",
+                        "remaining_sec": 259,
+                    },
+                },
+                now_ts=t1 + 40,
+            )
+            self.assertEqual(len(events), 1)
+
+            # Adjust console threshold from 5 min -> 3 min while 04:19 remains -> should re-arm and alert at 02:59
+            tracker.update_config(bot.BotConfig(secret_realm_alert_enabled=True, secret_realm_warn_minutes=3))
+            tracker.record_update(
+                {
+                    "pos": "",
+                    "raw": "第 15 層 · 深層礦坑秘境 Lv28-30 瘴氣 02:59",
+                    "secret_realm": {
+                        "active": True,
+                        "name": "第 15 層 · 深層礦坑秘境",
+                        "label": "瘴氣",
+                        "timer_text": "02:59",
+                        "remaining_sec": 179,
+                    },
+                },
+                now_ts=t1 + 120,
+            )
+            self.assertEqual(len(events), 2)
+            self.assertIn("低於 3 分鐘", events[-1]["title"])
+
+            # New secret realm run starts at 19:58 and drops below 3 min -> alerts again
+            t2 = t1 + 600
+            tracker.record_update(
+                {
+                    "pos": "",
+                    "raw": "第 15 層 · 深層礦坑秘境 Lv28-30 瘴氣 19:58",
+                    "secret_realm": {
+                        "active": True,
+                        "name": "第 15 層 · 深層礦坑秘境",
+                        "label": "瘴氣",
+                        "timer_text": "19:58",
+                        "remaining_sec": 1198,
+                    },
+                },
+                now_ts=t2,
+            )
+            tracker.record_update(
+                {
+                    "pos": "",
+                    "raw": "第 15 層 · 深層礦坑秘境 Lv28-30 瘴氣 02:50",
+                    "secret_realm": {
+                        "active": True,
+                        "name": "第 15 層 · 深層礦坑秘境",
+                        "label": "瘴氣",
+                        "timer_text": "02:50",
+                        "remaining_sec": 170,
+                    },
+                },
+                now_ts=t2 + 1028,
+            )
+            self.assertEqual(len(events), 3)
+
+            # Periodic stale cleanup clears display after 45s without updates
+            tracker.check_periodic(now_ts=t2 + 1028 + 50)
+            self.assertIsNone(tracker.get_snapshot()["secret_realm"])
+
+            # Disabled alert -> no notification
+            tracker.update_config(bot.BotConfig(secret_realm_alert_enabled=False, secret_realm_warn_minutes=10))
+            tracker.record_update(
+                {
+                    "pos": "",
+                    "raw": "第 15 層 · 深層礦坑秘境 Lv28-30 瘴氣 02:00",
+                    "secret_realm": {
+                        "active": True,
+                        "name": "第 15 層 · 深層礦坑秘境",
+                        "label": "瘴氣",
+                        "timer_text": "02:00",
+                        "remaining_sec": 120,
+                    },
+                },
+                now_ts=t2 + 2000,
+            )
+            self.assertEqual(len(events), 3)
+
     def test_server_websocket_and_http(self):
         events = []
         with tempfile.TemporaryDirectory() as tmpdir:

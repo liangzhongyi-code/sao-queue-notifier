@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         SAO 練功排隊通知器 (本機 -> Discord)
 // @namespace    https://github.com/liangzhongyi-code/sao-queue-notifier
-// @version      1.2.1
-// @description  自動讀取 Snored Art Online 練功排隊順位、角色發呆訊息與「我還在」確認彈窗，透過本機 WebSocket 回報並推播至 Discord
+// @version      1.3.0
+// @description  自動讀取 Snored Art Online 練功排隊順位、角色發呆訊息、「我還在」確認彈窗與秘境瘴氣倒數，透過本機 WebSocket 回報並推播至 Discord
 // @match        https://dev-sao.potato-proxy.com/*
 // @downloadURL  https://raw.githubusercontent.com/liangzhongyi-code/sao-queue-notifier/main/tampermonkey/sao-queue-reporter.user.js
 // @updateURL    https://raw.githubusercontent.com/liangzhongyi-code/sao-queue-notifier/main/tampermonkey/sao-queue-reporter.user.js
@@ -23,6 +23,10 @@
   const IDLE_REGEX = /(?:離線太久|角色開始發呆|開始發呆|閒置過久|即將被踢)/;
   const IDLE_COUNT_REGEX = /(?:離線太久，角色開始發呆|角色開始發呆|離線太久)/g;
   const STILL_HERE_REGEX = /我還在/;
+  const SECRET_REALM_NAME_REGEX = /第\s*\d+\s*層\s*[·・•\-]\s*[^\s]{0,24}[秘祕]境[^\s]{0,12}/;
+  const SECRET_REALM_TIMER_REGEX = /(瘴氣|毒霧|瘴毒|詛咒|侵蝕|寒氣|秘境倒數)\s*[：:]?\s*(\d{1,2}:\d{2}(?::\d{2})?)/;
+  const SECRET_REALM_LV_TIMER_REGEX =
+    /Lv\s*\d+(?:\s*[-~]\s*\d+)?\s+([\u4e00-\u9fffA-Za-z]{1,8})\s*[：:]?\s*(\d{1,2}:\d{2}(?::\d{2})?)/;
 
   if (typeof window.__stopQueueReporter === "function") {
     window.__stopQueueReporter();
@@ -34,6 +38,7 @@
   let lastSendTs = 0;
   let lastPosSent = undefined;
   let lastIdleEventSent = "";
+  let lastSecretRealmActive = false;
   let heartbeatTimer = null;
   let reconnectTimer = null;
 
@@ -98,6 +103,43 @@
     return false;
   };
 
+  const parseTimerSeconds = (timerText) => {
+    const parts = (timerText || "").trim().split(":").map((n) => Number.parseInt(n, 10));
+    if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+    if (parts.length === 2) {
+      const [m, s] = parts;
+      return s < 60 ? m * 60 + s : null;
+    }
+    if (parts.length === 3) {
+      const [h, m, s] = parts;
+      return m < 60 && s < 60 ? h * 3600 + m * 60 + s : null;
+    }
+    return null;
+  };
+
+  const detectSecretRealm = (full) => {
+    const nameMatch = full.match(SECRET_REALM_NAME_REGEX);
+    const hasSecretWord = Boolean(nameMatch) || /[秘祕]境/.test(full);
+    let timerMatch = full.match(SECRET_REALM_TIMER_REGEX);
+    if (!timerMatch && hasSecretWord) {
+      timerMatch = full.match(SECRET_REALM_LV_TIMER_REGEX);
+    }
+    if (!timerMatch) return null;
+
+    const label = (timerMatch[1] || "瘴氣").trim();
+    const timerText = (timerMatch[2] || "").trim();
+    const remainingSec = parseTimerSeconds(timerText);
+    if (remainingSec === null) return null;
+
+    return {
+      active: true,
+      name: nameMatch ? nameMatch[0].replace(/\s+/g, " ").trim() : "秘境",
+      label,
+      timer_text: timerText,
+      remaining_sec: remainingSec,
+    };
+  };
+
   const readState = () => {
     checkStillHerePopup();
 
@@ -118,6 +160,8 @@
       lastIdleCount = currentIdleCount;
     }
 
+    const secretRealm = detectSecretRealm(full);
+
     const m =
       full.match(/(?:練功排隊|排隊中?|目前順位|排隊順位)\s*第?\s*(\d+)\s*位/) ||
       (full.includes("排隊") ? full.match(/第\s*(\d+)\s*位/) : null);
@@ -131,6 +175,7 @@
       href: location.href,
       idle_event_id: idleEventId,
       idle_text: idleText,
+      secret_realm: secretRealm,
     };
   };
 
@@ -140,11 +185,14 @@
     const state = readState();
     const posChanged = state.pos !== lastPosSent;
     const idleChanged = Boolean(state.idle_event_id) && state.idle_event_id !== lastIdleEventSent;
+    const secretRealmActive = Boolean(state.secret_realm && state.secret_realm.active);
+    const secretRealmStateChanged = secretRealmActive !== lastSecretRealmActive;
 
     if (
       reason === "mutation" &&
       !posChanged &&
       !idleChanged &&
+      !secretRealmStateChanged &&
       now - lastSendTs < MUTATION_THROTTLE_MS
     ) {
       return;
@@ -152,6 +200,7 @@
 
     lastSendTs = now;
     lastPosSent = state.pos;
+    lastSecretRealmActive = secretRealmActive;
     if (state.idle_event_id) {
       lastIdleEventSent = state.idle_event_id;
     }

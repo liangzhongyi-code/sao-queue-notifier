@@ -8,7 +8,14 @@ from tkinter import ttk
 from tkinter.scrolledtext import ScrolledText
 import webbrowser
 
-from bot import BotConfig, QueueBotServer, format_duration, normalize_mention, send_test_notification
+from bot import (
+    BotConfig,
+    QueueBotServer,
+    format_countdown,
+    format_duration,
+    normalize_mention,
+    send_test_notification,
+)
 from updater import APP_VERSION, check_latest_release, download_update_exe, launch_windows_self_update
 from win_utils import (
     SingleInstanceGuard,
@@ -122,6 +129,17 @@ class RoundedCard(tk.Frame):
             self._canvas.create_line(
                 self._radius + 2, 2, w - self._radius - 2, 2, fill=self._accent_top, width=2
             )
+
+    def set_style(self, accent_top: str | None = None, border: str | None = None):
+        changed = False
+        if accent_top is not None and accent_top != self._accent_top:
+            self._accent_top = accent_top
+            changed = True
+        if border is not None and border != self._border:
+            self._border = border
+            changed = True
+        if changed:
+            self._redraw()
 
 
 class RoundedButton(tk.Canvas):
@@ -464,8 +482,8 @@ class SaoQueueNotifierApp:
         self.root = root
         self.instance_guard = instance_guard
         self.root.title(f"SAO 練功排隊通知器 {APP_VERSION}")
-        self.root.geometry("740x860")
-        self.root.minsize(680, 770)
+        self.root.geometry("740x895")
+        self.root.minsize(680, 800)
         self.root.configure(bg=BG_MAIN)
 
         self.app_dir = get_app_dir()
@@ -655,7 +673,10 @@ class SaoQueueNotifierApp:
 
         left_stat = tk.Frame(top_row, bg=BG_CARD)
         left_stat.pack(side="left", anchor="w")
-        tk.Label(left_stat, text="目前排隊順位", bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 9)).pack(anchor="w")
+        self.lbl_pos_caption = tk.Label(
+            left_stat, text="目前排隊順位", bg=BG_CARD, fg=FG_MUTED, font=("Microsoft JhengHei UI", 9)
+        )
+        self.lbl_pos_caption.pack(anchor="w")
         self.lbl_pos = tk.Label(
             left_stat, text="等待連線中", bg=BG_CARD, fg=TEAL, font=("Microsoft JhengHei UI", 23, "bold")
         )
@@ -802,11 +823,32 @@ class SaoQueueNotifierApp:
         ).pack(side="left", padx=(18, 0))
 
         chk_row2 = tk.Frame(chk_grid, bg=BG_CARD)
-        chk_row2.pack(fill="x")
+        chk_row2.pack(fill="x", pady=(0, 4))
         ttk.Checkbutton(
             chk_row2,
             text="啟用角色發呆防踢警告（偵測到「開始發呆」或「我還在」彈窗時立即通知）",
             variable=self.var_idle_alert,
+        ).pack(side="left")
+
+        self.var_secret_realm_alert = tk.BooleanVar(value=True)
+        self.var_secret_realm_warn_min = tk.StringVar(value="5")
+        chk_row3 = tk.Frame(chk_grid, bg=BG_CARD)
+        chk_row3.pack(fill="x")
+        ttk.Checkbutton(
+            chk_row3,
+            text="啟用秘境倒數警告（紫色框／瘴氣），低於",
+            variable=self.var_secret_realm_alert,
+            command=self._sync_sr_entry_state,
+        ).pack(side="left")
+        self.ent_sr_warn_min = self._make_entry(chk_row3, self.var_secret_realm_warn_min, width=4)
+        self.ent_sr_warn_min.configure(justify="center")
+        self.ent_sr_warn_min.pack(side="left", padx=(6, 6), ipady=2)
+        tk.Label(
+            chk_row3,
+            text="分鐘時通知（預設 5，可設 1～60）",
+            bg=BG_CARD,
+            fg=FG_MUTED,
+            font=("Microsoft JhengHei UI", 9),
         ).pack(side="left")
 
         # Action buttons row
@@ -1002,6 +1044,14 @@ class SaoQueueNotifierApp:
         except Exception:
             pass
 
+    def _sync_sr_entry_state(self):
+        enabled = bool(self.var_secret_realm_alert.get())
+        self.ent_sr_warn_min.configure(
+            state="normal" if enabled else "disabled",
+            disabledbackground="#0D1426",
+            disabledforeground="#475569",
+        )
+
     def _load_form_from_config(self):
         c = self.config
         self.var_webhook.set(c.discord_webhook_url)
@@ -1013,6 +1063,9 @@ class SaoQueueNotifierApp:
         self.var_port.set(str(c.port))
         self.var_minimize_to_tray.set(bool(c.minimize_to_tray))
         self.var_idle_alert.set(bool(c.idle_alert_enabled))
+        self.var_secret_realm_alert.set(bool(c.secret_realm_alert_enabled))
+        self.var_secret_realm_warn_min.set(str(c.secret_realm_warn_minutes))
+        self._sync_sr_entry_state()
         self._refresh_mention_hint()
 
     def _read_config_from_form(self) -> BotConfig | None:
@@ -1021,8 +1074,9 @@ class SaoQueueNotifierApp:
             interval = int(self.var_interval.get().strip() or "60")
             threshold = int(self.var_threshold.get().strip() or "10")
             stale = int(self.var_stale.get().strip() or "180")
+            sr_warn_min = int(self.var_secret_realm_warn_min.get().strip() or "5")
         except ValueError:
-            self._show_dialog("輸入格式錯誤", "埠號、秒數與門檻必須為整數。", kind="error")
+            self._show_dialog("輸入格式錯誤", "埠號、秒數、門檻與秘境警告分鐘必須為整數。", kind="error")
             return None
 
         mention_norm = normalize_mention(self.var_mention.get())
@@ -1042,12 +1096,15 @@ class SaoQueueNotifierApp:
             minimize_to_tray=bool(self.var_minimize_to_tray.get()),
             idle_alert_enabled=bool(self.var_idle_alert.get()),
             idle_alert_cooldown_sec=self.config.idle_alert_cooldown_sec,
+            secret_realm_alert_enabled=bool(self.var_secret_realm_alert.get()),
+            secret_realm_warn_minutes=sr_warn_min,
         ).sanitized()
 
         self.var_port.set(str(cfg.port))
         self.var_interval.set(str(cfg.report_interval_sec))
         self.var_threshold.set(str(cfg.alert_threshold))
         self.var_stale.set(str(cfg.stale_timeout_sec))
+        self.var_secret_realm_warn_min.set(str(cfg.secret_realm_warn_minutes))
         return cfg
 
     def _toggle_webhook_visibility(self):
@@ -1056,9 +1113,11 @@ class SaoQueueNotifierApp:
         self.btn_toggle_wh.configure(text="隱藏" if self.webhook_visible else "顯示")
 
     def _classify_log_tag(self, text: str) -> str:
-        if any(k in text for k in ("發呆警告", "錯誤", "失敗", "超過時限", "被佔用", "已斷線")):
+        if any(k in text for k in ("發呆警告", "錯誤", "失敗", "超過時限", "被佔用", "已斷線", "時間已到")):
             return "danger"
-        if any(k in text for k in ("維護", "更新中")):
+        if "秘境" in text and "警告" in text:
+            return "danger"
+        if any(k in text for k in ("維護", "更新中", "秘境")):
             return "maint"
         if any(k in text for k in ("排隊完成", "已連線", "已恢復", "更新完成", "維護／更新已結束")):
             return "success"
@@ -1181,6 +1240,8 @@ class SaoQueueNotifierApp:
         first_pos = first.get("pos")
         next_pos = snap.get("next_notify_pos")
         metrics = snap.get("metrics") or {}
+        sr = snap.get("secret_realm")
+        sr_active = isinstance(sr, dict) and bool(sr.get("active"))
 
         if not self.server or not self.server.running:
             self.status_badge.set_status("● 已停止", RED)
@@ -1199,6 +1260,8 @@ class SaoQueueNotifierApp:
             tray_tip = f"SAO 練功排隊通知器｜等待瀏覽器連線 (:{self.config.port})"
 
         if mode == "maintenance":
+            self.lbl_pos_caption.configure(text="目前排隊順位")
+            self.status_card.set_style(accent_top=PURPLE, border=BORDER)
             self.lbl_pos.configure(text="伺服器維護／更新中", fg=PURPLE)
             self.lbl_prog.configure(text="本次排隊進度：伺服器維護暫停中")
             self.progress_bar.set_progress(0.0, PURPLE)
@@ -1208,6 +1271,8 @@ class SaoQueueNotifierApp:
                 tray_tip = "SAO 練功排隊通知器｜伺服器維護／更新中"
         elif mode == "queuing" and pos is not None:
             is_low = pos <= self.config.alert_threshold
+            self.lbl_pos_caption.configure(text="目前排隊順位")
+            self.status_card.set_style(accent_top=AMBER if is_low else TEAL, border=BORDER)
             self.lbl_pos.configure(text=f"第 {pos} 位", fg=AMBER if is_low else TEAL)
             if first_pos and first_pos > 0:
                 advanced = max(0, first_pos - pos)
@@ -1225,35 +1290,73 @@ class SaoQueueNotifierApp:
                 next_brief = f"下次：{next_pos}" if next_pos is not None else "待完成"
                 tray_status = f"目前狀態：第 {pos} 位（{next_brief}）"
                 tray_tip = f"SAO 練功排隊通知器｜第 {pos} 位（{next_brief}）"
+        elif clients > 0 and sr_active:
+            rem_sec = int(sr.get("remaining_sec") or 0)
+            sr_name = sr.get("name") or "秘境"
+            sr_label = sr.get("label") or "瘴氣"
+            sr_timer = sr.get("timer_text") or format_countdown(rem_sec)
+            warn_min = self.config.secret_realm_warn_minutes
+            is_sr_warn = rem_sec <= warn_min * 60
+            sr_color = RED if is_sr_warn else PURPLE
+
+            self.lbl_pos_caption.configure(text=f"秘境倒數計時（{sr_label}）")
+            self.status_card.set_style(accent_top=sr_color, border=sr_color)
+            self.lbl_pos.configure(text=f"{sr_label} {sr_timer}", fg=sr_color)
+            denom = max(1200, warn_min * 60, rem_sec)
+            ratio = max(0.03, min(1.0, rem_sec / denom)) if rem_sec > 0 else 0.0
+            warn_tag = "⚠ 已低於警告區間！" if is_sr_warn else "倒數監控中"
+            self.lbl_prog.configure(
+                text=f"秘境狀態：{sr_name}｜{sr_label}剩餘 {format_duration(rem_sec)}（{warn_tag}）"
+            )
+            self.progress_bar.set_progress(ratio, sr_color)
+            if self.server and self.server.running:
+                tray_color = sr_color
+                tray_status = f"目前狀態：秘境 {sr_label} {sr_timer}"
+                tray_tip = f"SAO 練功排隊通知器｜{sr_name} {sr_label} {sr_timer}"
         elif clients > 0:
+            self.lbl_pos_caption.configure(text="目前排隊順位")
+            self.status_card.set_style(accent_top=TEAL, border=BORDER)
             self.lbl_pos.configure(text="目前未排隊", fg=GREEN)
             self.lbl_prog.configure(text="本次排隊進度：目前遊戲中（無排隊）")
             self.progress_bar.set_progress(1.0, GREEN)
         else:
+            self.lbl_pos_caption.configure(text="目前排隊順位")
+            self.status_card.set_style(accent_top=TEAL, border=BORDER)
             self.lbl_pos.configure(text="等待連線中", fg=FG_MUTED)
             self.lbl_prog.configure(text="本次排隊進度：等待瀏覽器連線")
             self.progress_bar.set_progress(0.0, TEAL)
 
         if mode == "maintenance":
             self.lbl_next.configure(text="下次預計通知：伺服器開機時")
-        elif self.config.report_mode == "milestone":
-            if mode == "queuing":
-                next_txt = f"第 {next_pos} 位" if next_pos is not None else "排隊完成時"
+            self.lbl_eta.configure(text="推進速度／預估時間：維護暫停中")
+        elif mode == "idle" and clients > 0 and sr_active:
+            warn_min = self.config.secret_realm_warn_minutes
+            if not self.config.secret_realm_alert_enabled:
+                self.lbl_next.configure(text="秘境警告：已停用")
+            elif sr.get("warned"):
+                self.lbl_next.configure(text=f"秘境警告：已通知（低於 {warn_min} 分）")
             else:
-                next_txt = "—"
-            self.lbl_next.configure(text=f"下次預計通知：{next_txt}")
+                self.lbl_next.configure(text=f"秘境警告：低於 {warn_min} 分鐘時通知")
+            self.lbl_eta.configure(text=f"目前秘境：{sr.get('name') or '秘境'}")
         else:
-            self.lbl_next.configure(text=f"定時回報：每 {self.config.report_interval_sec} 秒")
+            if self.config.report_mode == "milestone":
+                if mode == "queuing":
+                    next_txt = f"第 {next_pos} 位" if next_pos is not None else "排隊完成時"
+                else:
+                    next_txt = "—"
+                self.lbl_next.configure(text=f"下次預計通知：{next_txt}")
+            else:
+                self.lbl_next.configure(text=f"定時回報：每 {self.config.report_interval_sec} 秒")
 
-        rate = metrics.get("recent_rate_per_min") or metrics.get("overall_rate_per_min")
-        eta_sec = metrics.get("eta_seconds")
-        eta_clock = metrics.get("eta_clock")
-        if rate is not None and eta_sec is not None:
-            self.lbl_eta.configure(text=f"均速約 {rate:.1f} 人/分｜預估 {format_duration(eta_sec)}（約 {eta_clock}）")
-        elif rate is not None:
-            self.lbl_eta.configure(text=f"均速約 {rate:.1f} 人/分")
-        else:
-            self.lbl_eta.configure(text="推進速度／預估時間：樣本累積中")
+            rate = metrics.get("recent_rate_per_min") or metrics.get("overall_rate_per_min")
+            eta_sec = metrics.get("eta_seconds")
+            eta_clock = metrics.get("eta_clock")
+            if rate is not None and eta_sec is not None:
+                self.lbl_eta.configure(text=f"均速約 {rate:.1f} 人/分｜預估 {format_duration(eta_sec)}（約 {eta_clock}）")
+            elif rate is not None:
+                self.lbl_eta.configure(text=f"均速約 {rate:.1f} 人/分")
+            else:
+                self.lbl_eta.configure(text="推進速度／預估時間：樣本累積中")
 
         self._update_tray_appearance(tray_color, tray_status, tray_tip)
 
